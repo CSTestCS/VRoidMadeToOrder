@@ -508,6 +508,10 @@ class Game {
       for (const m of this.mixamo) { const b = await getFile(m.key); if (b) mixamo.push({ key: m.key, buffer: b, kind: m.kind }); }
       const c = await Customer.create(this.engine, entry, (await this.buffer(entry)).slice(0), { shading: this.shading, mixamo });
       this.customer = c;
+      // decide why they've come in now, so someone missing a piece of clothing walks in without it
+      const cats = [...new Set(this.templates.list.map(t => t.category))];
+      this.pendingRequest = generateRequest(c, cats, this.state.minutes);
+      if (this.pendingRequest.scenario === 'missing') c.dress(this.pendingRequest.category);
       const P = n => this.shop.pt(n);
       c.root.position.copy(P('Spawn_Outside'));
       this.refreshHUD();
@@ -518,7 +522,7 @@ class Game {
       this.shop.swingDoor(false);
       c.faceTo(this.engine.camera.position);
       c.lookAt(this.engine.camera);
-      c.setExpression('happy', 0.5);
+      c.setExpression(this.pendingRequest?.mood || 'happy', 0.5);
       this.showRequest();
     } catch (e) {
       console.error(e);
@@ -532,7 +536,9 @@ class Game {
   showRequest() {
     const c = this.customer;
     const cats = [...new Set(this.templates.list.map(t => t.category))];
-    const req = generateRequest(c, cats, this.state.minutes);
+    const req = this.pendingRequest || generateRequest(c, cats, this.state.minutes);
+    this.pendingRequest = null;
+    req.deadline = Math.max(req.deadline, this.state.minutes + req.urgency.hours * 60);
     this.request = req;
     this.bubble = mount(h('div', { class: 'speech' }, h('div', { class: 'who' }, c.name), req.text));
     const stamp = (cls, label, fn) => h('button', { class: 'stamp ' + cls, onclick: e => {

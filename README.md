@@ -13,6 +13,12 @@ Almost everything is done by handling things in the 3D world. Hovering an object
    - Accepted customers walk around the counter to the back room, and the camera follows them.
    - The catalog and the ledger are books on the counter. Click one to leaf through it. Whatever you order arrives in the back room.
    - A customer slides an order ticket across the counter with their request: style targets (modest ↔ revealing, simple ↔ decorated, monotone ↔ colourful, budget ↔ luxury), colour, feel and urgency. Stamp it ACCEPTED (you get a down payment) or DECLINED.
+   - Customers come in for different reasons:
+     - an event coming up;
+     - a lost or ruined piece of clothing they need replaced fast (they walk in without it, and pay extra);
+     - boredom with their wardrobe, wanting something unique and decorated;
+     - a new job, with the look that workplace calls for;
+     - an accident, needing new underwear quickly and discreetly.
 2. **Back room**: four stations. Walk between them with the dock at the bottom or the keys 1–4. The order ticket stays pinned in the corner, and Esc puts down the tool you're holding.
    - The 🧍 T-pose button switches the customer between standing idle and holding a T-pose.
    - The 🚪 Shop button (or the menu) steps out to the shop without giving up the commission; the "Back to the workroom" button in the shop returns.
@@ -46,6 +52,7 @@ Almost everything is done by handling things in the 3D world. Hovering an object
 Customers sometimes ask for underwear (a bra, briefs, boxers…), cut down from a top or bottom pattern and judged on how much of that zone it covers.
 
 **Customers** are randomised: skin, hair and eye colours, outfit colours, height, walk and idle. They use the bundled skin texture, tinted to the model's own skin tone, unless the model's "Keep this model's own skin texture" box is ticked. Walks and idles come from the bundled motion-capture set, with happy, sad and impatient variants for the mood of the moment. Customers follow you with their eyes and turn their head toward you. They wear underwear from a set of painted overlays, recoloured to suit each customer.
+- Names come mostly from the US and Japan (several hundred first and last names), with the surname usually matching the first name's origin.
 - Male customers get male names and only brief and trunk cuts.
 - Female customers get female names and wear a bra 80% of the time.
 - Body type is detected from the model, or set per model in the main menu under Customers.

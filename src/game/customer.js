@@ -3,7 +3,7 @@ import { createAvatar, applyShading, tintTexture, REPLACES, disposeAvatar } from
 import { Animator, makeWalkClip, makeIdleClip, makePoseClip, WALK_STYLES, IDLE_STYLES, parseFBX, retargetMixamo } from '../engine/anim.js';
 import { captureRest } from '../garment/template.js';
 import { rand, pick, randi, shuffle, withSeed } from '../util/rand.js';
-import { FEMALE_NAMES, MALE_NAMES, LAST_NAMES } from './data.js';
+import { randomName } from './data.js';
 import { chooseUnderwear, paintUnderwearSet, detectGender } from './underwear.js';
 import { builtinFor, builtinAnimBuffer, moodAnim } from './anims.js';
 
@@ -72,7 +72,7 @@ export class Customer {
     const body = c.avatar.parts.find(p => p.cat === 'body');
     const cfgG = (entry.config || {}).gender;
     c.gender = cfgG === 'male' || cfgG === 'female' ? cfgG : (body ? detectGender(c.avatar, body.mesh) : 'female');
-    c.name = withSeed(seed, () => `${pick(c.gender === 'male' ? MALE_NAMES : FEMALE_NAMES)} ${pick(LAST_NAMES)}`);
+    c.name = withSeed(seed, () => randomName(c.gender));
     c.shading = shading;
     if (!(entry.config || {}).keepSkin) await overrideSkin(c.avatar);
     withSeed(seed + 1, () => c.randomize());

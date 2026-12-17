@@ -192,27 +192,57 @@ export const STARTING_STATE = {
   buttons: [{ type: 'wood', color: '#8a5a32', count: 6 }],
 };
 
-export const FEMALE_NAMES = ['Aiko', 'Hana', 'Mika', 'Yui', 'Rin', 'Emi', 'Noa', 'Lena', 'Clara', 'Iris', 'Mila', 'Ivy', 'June', 'Rosa', 'Nina', 'Ada', 'Lucia', 'Mei', 'Kira', 'Saki', 'Yuna', 'Wren', 'Ola', 'Pia', 'Dara', 'Sophie', 'Elena', 'Maya', 'Chloe', 'Anya', 'Freya', 'Nadia', 'Amara', 'Keiko', 'Sakura', 'Greta'];
-export const MALE_NAMES = ['Kaito', 'Ren', 'Haru', 'Theo', 'Felix', 'Riku', 'Akira', 'Eli', 'Tomo', 'Hiroshi', 'Kenji', 'Daichi', 'Marco', 'Lukas', 'Oscar', 'Jonas', 'Mateo', 'Hugo', 'Aaron', 'Victor', 'Ivan', 'Samuel', 'Kofi', 'Tariq', 'Sven', 'Diego', 'Yusuf', 'Ethan', 'Leon', 'Arthur'];
+// first names are grouped by origin, so the surname can usually match where the name is from
+const NAMES = {
+  jp: {
+    female: ['Aiko', 'Hana', 'Mika', 'Yui', 'Rin', 'Emi', 'Noa', 'Mei', 'Saki', 'Yuna', 'Keiko', 'Sakura', 'Haruka', 'Aoi', 'Misaki', 'Nanami', 'Ayaka', 'Kaori', 'Yuki', 'Hinata', 'Akane', 'Asuka', 'Chihiro', 'Eri', 'Fumika', 'Hikari', 'Honoka', 'Kana', 'Kanon', 'Kokoro', 'Mai', 'Mao', 'Megumi', 'Miho', 'Minami', 'Mio', 'Miyu', 'Momoka', 'Nao', 'Natsuki', 'Rena', 'Riko', 'Risa', 'Sae', 'Sayaka', 'Shiori', 'Tomoko', 'Yoko', 'Yumi', 'Yuriko', 'Ami', 'Chika', 'Erika', 'Haruna', 'Izumi', 'Kaede', 'Kasumi', 'Maki', 'Nozomi', 'Reiko', 'Sachiko', 'Satsuki', 'Tsubasa', 'Wakana', 'Yuzuki', 'Airi', 'Ayane', 'Hitomi', 'Junko', 'Michiko', 'Naomi', 'Rumi', 'Shizuka', 'Tamaki', 'Umeko'],
+    male: ['Kaito', 'Ren', 'Haru', 'Riku', 'Akira', 'Tomo', 'Hiroshi', 'Kenji', 'Daichi', 'Takumi', 'Shota', 'Yuto', 'Sota', 'Daiki', 'Kazuki', 'Haruto', 'Minato', 'Yamato', 'Sora', 'Itsuki', 'Asahi', 'Hayato', 'Hiroki', 'Kenta', 'Koji', 'Kota', 'Makoto', 'Masaki', 'Naoki', 'Ryo', 'Ryota', 'Satoshi', 'Shin', 'Shun', 'Takeshi', 'Taro', 'Tatsuya', 'Tetsuya', 'Yuki', 'Yusuke', 'Yuya', 'Atsushi', 'Daisuke', 'Eiji', 'Goro', 'Hideo', 'Ichiro', 'Jun', 'Kazuya', 'Keisuke', 'Kosuke', 'Manabu', 'Noboru', 'Osamu', 'Ryusei', 'Shinji', 'Shohei', 'Sho', 'Tadashi', 'Tsubasa', 'Yoshiki', 'Yuma', 'Kiyoshi', 'Masato', 'Rintaro'],
+    last: ['Sato', 'Suzuki', 'Takahashi', 'Tanaka', 'Watanabe', 'Ito', 'Yamamoto', 'Nakamura', 'Kobayashi', 'Kato', 'Yoshida', 'Yamada', 'Sasaki', 'Yamaguchi', 'Matsumoto', 'Inoue', 'Kimura', 'Hayashi', 'Shimizu', 'Yamazaki', 'Mori', 'Abe', 'Ikeda', 'Hashimoto', 'Yamashita', 'Ishikawa', 'Nakajima', 'Maeda', 'Fujita', 'Ogawa', 'Goto', 'Okada', 'Hasegawa', 'Murakami', 'Kondo', 'Ishii', 'Saito', 'Sakamoto', 'Endo', 'Aoki', 'Fujii', 'Nishimura', 'Fukuda', 'Ota', 'Miura', 'Okamoto', 'Matsuda', 'Nakagawa', 'Nakano', 'Harada', 'Ono', 'Tamura', 'Takeuchi', 'Kaneko', 'Wada', 'Nakayama', 'Ishida', 'Ueda', 'Morita', 'Hara', 'Shibata', 'Sakai', 'Kudo', 'Yokoyama', 'Miyazaki', 'Miyamoto', 'Uchida', 'Takagi', 'Ando', 'Taniguchi', 'Ohno', 'Maruyama', 'Imai', 'Takada', 'Fujiwara', 'Hirano', 'Kubo', 'Matsui', 'Chiba', 'Iwasaki', 'Sakurai', 'Kinoshita', 'Nomura', 'Matsuo', 'Kikuchi', 'Sugiyama', 'Arai', 'Kubota', 'Hirata', 'Kumagai', 'Honda', 'Kawaguchi'],
+  },
+  us: {
+    female: ['Emily', 'Madison', 'Ashley', 'Jessica', 'Brittany', 'Hailey', 'Taylor', 'Sarah', 'Hannah', 'Abigail', 'Olivia', 'Emma', 'Ava', 'Isabella', 'Mia', 'Harper', 'Evelyn', 'Avery', 'Ella', 'Scarlett', 'Grace', 'Lily', 'Addison', 'Aubrey', 'Brooklyn', 'Savannah', 'Riley', 'Kayla', 'Megan', 'Lauren', 'Amanda', 'Stephanie', 'Jennifer', 'Nicole', 'Samantha', 'Rachel', 'Kimberly', 'Heather', 'Amber', 'Danielle', 'Tiffany', 'Crystal', 'Kelsey', 'Courtney', 'Mackenzie', 'Morgan', 'Paige', 'Sydney', 'Destiny', 'Jasmine', 'Alexis', 'Kaylee', 'Peyton', 'Natalie', 'Allison', 'Victoria', 'Brianna', 'Haley', 'Katie', 'Becky', 'Shelby', 'Dakota', 'Cheyenne', 'Jenna', 'Erin', 'Molly', 'Caroline', 'Claire', 'Audrey', 'Stella', 'Nora', 'Hazel', 'Violet', 'Aurora', 'Penelope', 'Layla', 'Zoey', 'Kennedy', 'Lindsey', 'Tara'],
+    male: ['Jacob', 'Tyler', 'Brandon', 'Austin', 'Cody', 'Jake', 'Logan', 'Michael', 'Matthew', 'Joshua', 'Christopher', 'Andrew', 'Daniel', 'Ryan', 'Justin', 'Kyle', 'Zachary', 'Dylan', 'Hunter', 'Caleb', 'Connor', 'Mason', 'Noah', 'Liam', 'Jackson', 'Aiden', 'Carter', 'Wyatt', 'Grayson', 'Owen', 'Lucas', 'Elijah', 'James', 'Benjamin', 'William', 'Henry', 'Jack', 'Levi', 'Gavin', 'Chase', 'Cole', 'Bryce', 'Trevor', 'Travis', 'Derek', 'Garrett', 'Shane', 'Dustin', 'Chad', 'Brett', 'Jared', 'Jeremy', 'Corey', 'Blake', 'Colton', 'Brady', 'Tucker', 'Bryson', 'Easton', 'Jaxon', 'Landon', 'Parker', 'Cooper', 'Nolan', 'Eric', 'Kevin', 'Jason', 'Brian', 'Scott', 'Greg', 'Troy', 'Wade', 'Dalton', 'Hank', 'Beau', 'Marcus', 'DeShawn', 'Malik', 'Terrell', 'Andre'],
+    last: ['Smith', 'Johnson', 'Williams', 'Brown', 'Jones', 'Miller', 'Davis', 'Wilson', 'Anderson', 'Taylor', 'Thomas', 'Moore', 'Jackson', 'White', 'Harris', 'Martin', 'Thompson', 'Clark', 'Lewis', 'Robinson', 'Walker', 'Young', 'Allen', 'King', 'Wright', 'Scott', 'Hill', 'Green', 'Adams', 'Baker', 'Nelson', 'Carter', 'Mitchell', 'Roberts', 'Turner', 'Phillips', 'Campbell', 'Parker', 'Evans', 'Edwards', 'Collins', 'Stewart', 'Morris', 'Murphy', 'Cook', 'Rogers', 'Morgan', 'Peterson', 'Cooper', 'Reed', 'Bailey', 'Bell', 'Howard', 'Ward', 'Cox', 'Richardson', 'Wood', 'Watson', 'Brooks', 'Bennett', 'Gray', 'James', 'Hughes', 'Price', 'Sanders', 'Myers', 'Long', 'Ross', 'Foster', 'Powell', 'Jenkins', 'Perry', 'Russell', 'Sullivan', 'Fisher', 'Henderson', 'Coleman', 'Simmons', 'Patterson', 'Jordan', 'Reynolds', 'Hamilton', 'Graham', 'Wallace', 'Cole', 'West', 'Hayes', 'Bryant', 'Griffin', 'Ellis', 'Stevens', 'Tucker', 'Porter', 'Hunter', 'Hicks', 'Crawford', 'Boyd', 'Mason', 'Warren', 'Dixon', 'Burns', 'Gordon', 'Shaw', 'Holmes', 'Rice', 'Hunt', 'Black', 'Palmer', 'Wagner', 'Fox', 'McCoy', 'Hart', 'Blake', 'Quinn', 'Vance', 'Marsh'],
+  },
+  world: {
+    female: ['Lena', 'Clara', 'Iris', 'Mila', 'Ivy', 'June', 'Rosa', 'Nina', 'Ada', 'Lucia', 'Kira', 'Wren', 'Ola', 'Pia', 'Dara', 'Sophie', 'Elena', 'Maya', 'Chloe', 'Anya', 'Freya', 'Nadia', 'Amara', 'Greta', 'Ingrid', 'Camille', 'Giulia', 'Sofia', 'Valentina', 'Ji-woo', 'Min-seo', 'Linh', 'Priya', 'Zara', 'Leila', 'Astrid', 'Mariana', 'Chiara', 'Yasmin', 'Ines'],
+    male: ['Theo', 'Felix', 'Eli', 'Marco', 'Lukas', 'Oscar', 'Jonas', 'Mateo', 'Hugo', 'Aaron', 'Victor', 'Ivan', 'Samuel', 'Kofi', 'Tariq', 'Sven', 'Diego', 'Yusuf', 'Ethan', 'Leon', 'Arthur', 'Matteo', 'Luca', 'Emil', 'Rafael', 'Min-jun', 'Ji-ho', 'Minh', 'Arjun', 'Omar', 'Nikolai', 'Bastien', 'Joaquin', 'Anders', 'Kwame'],
+    last: ['Lindqvist', 'Moreau', 'Rossi', 'Novak', 'Okafor', 'Silva', 'Weber', 'Park', 'Nguyen', 'Kim', 'Lee', 'Garcia', 'Martinez', 'Lopez', 'Hernandez', 'Muller', 'Schmidt', 'Dubois', 'Bianchi', 'Kowalski', 'Andersen', 'Petrov', 'Costa', 'Mensah', 'Patel', 'Singh', 'Haddad', 'Fischer', 'Jansen', 'Tran', 'Choi', 'Romano'],
+  },
+};
+// how often each origin turns up: mostly US and Japanese customers
+const ORIGIN_WEIGHT = { jp: 0.4, us: 0.4, world: 0.2 };
+export const FEMALE_NAMES = Object.values(NAMES).flatMap(n => n.female);
+export const MALE_NAMES = Object.values(NAMES).flatMap(n => n.male);
 export const FIRST_NAMES = [...FEMALE_NAMES, ...MALE_NAMES];
-export const LAST_NAMES = ['Sato', 'Tanaka', 'Mori', 'Kobayashi', 'Hart', 'Lindqvist', 'Moreau', 'Rossi', 'Novak', 'Okafor', 'Silva', 'Weber', 'Park', 'Nguyen', 'Ito', 'Fujita', 'Blake', 'Marsh', 'Vance', 'Quinn'];
+export const LAST_NAMES = Object.values(NAMES).flatMap(n => n.last);
+
+// a full name; the surname usually (85%) comes from the same origin as the first name
+export function randomName(gender, rnd = Math.random) {
+  const pickOf = a => a[Math.floor(rnd() * a.length)];
+  let x = rnd() * 1, origin = 'world';
+  for (const [k, w] of Object.entries(ORIGIN_WEIGHT)) { if (x < w) { origin = k; break; } x -= w; }
+  const first = pickOf(NAMES[origin][gender === 'male' ? 'male' : 'female']);
+  const lastOrigin = rnd() < 0.85 ? origin : pickOf(Object.keys(NAMES));
+  return `${first} ${pickOf(NAMES[lastOrigin].last)}`;
+}
 
 export const OCCASIONS = [
-  { id: 'gala', text: 'a gala dinner', formal: 0.9, deco: 0.6, lux: 0.85, modest: 0.6 },
-  { id: 'wedding', text: "my friend's wedding", formal: 0.8, deco: 0.6, lux: 0.7, modest: 0.7 },
-  { id: 'interview', text: 'a job interview', formal: 0.8, deco: 0.15, lux: 0.5, modest: 0.85, mono: true },
-  { id: 'date', text: 'a first date', formal: 0.5, deco: 0.45, lux: 0.5, modest: 0.45 },
+  { id: 'gala', event: true, text: 'a gala dinner', formal: 0.9, deco: 0.6, lux: 0.85, modest: 0.6 },
+  { id: 'wedding', event: true, text: "my friend's wedding", formal: 0.8, deco: 0.6, lux: 0.7, modest: 0.7 },
+  { id: 'interview', event: true, text: 'a job interview', formal: 0.8, deco: 0.15, lux: 0.5, modest: 0.85, mono: true },
+  { id: 'date', event: true, text: 'a first date', formal: 0.5, deco: 0.45, lux: 0.5, modest: 0.45 },
   { id: 'beach', text: 'a beach trip', formal: 0.1, deco: 0.35, lux: 0.2, modest: 0.2, tags: ['breathable', 'summer'] },
-  { id: 'concert', text: 'a rock concert', formal: 0.1, deco: 0.5, lux: 0.35, modest: 0.35, tags: ['edgy'] },
+  { id: 'concert', event: true, text: 'a rock concert', formal: 0.1, deco: 0.5, lux: 0.35, modest: 0.35, tags: ['edgy'] },
   { id: 'hike', text: 'a mountain hike', formal: 0, deco: 0.1, lux: 0.25, modest: 0.85, tags: ['sturdy', 'warm'] },
-  { id: 'festival', text: 'the summer festival', formal: 0.2, deco: 0.75, lux: 0.35, modest: 0.5, colorful: true },
+  { id: 'festival', event: true, text: 'the summer festival', formal: 0.2, deco: 0.75, lux: 0.35, modest: 0.5, colorful: true },
   { id: 'office', text: 'everyday office wear', formal: 0.65, deco: 0.15, lux: 0.4, modest: 0.85, mono: true },
   { id: 'lounging', text: 'lounging around at home', formal: 0, deco: 0.1, lux: 0.2, modest: 0.5, tags: ['soft'] },
   { id: 'winter', text: 'the coming winter', formal: 0.3, deco: 0.25, lux: 0.45, modest: 0.9, tags: ['warm'] },
-  { id: 'stage', text: 'a stage performance', formal: 0.4, deco: 0.9, lux: 0.6, modest: 0.3, colorful: true },
-  { id: 'club', text: 'a night out dancing', formal: 0.3, deco: 0.55, lux: 0.5, modest: 0.15 },
-  { id: 'garden', text: 'a garden tea party', formal: 0.5, deco: 0.6, lux: 0.5, modest: 0.7, tags: ['cute'] },
-  { id: 'funeral', text: 'a memorial service', formal: 0.85, deco: 0.05, lux: 0.5, modest: 0.95, mono: true, color: 'black' },
+  { id: 'stage', event: true, text: 'a stage performance', formal: 0.4, deco: 0.9, lux: 0.6, modest: 0.3, colorful: true },
+  { id: 'club', event: true, text: 'a night out dancing', formal: 0.3, deco: 0.55, lux: 0.5, modest: 0.15 },
+  { id: 'garden', event: true, text: 'a garden tea party', formal: 0.5, deco: 0.6, lux: 0.5, modest: 0.7, tags: ['cute'] },
+  { id: 'funeral', event: true, text: 'a memorial service', formal: 0.85, deco: 0.05, lux: 0.5, modest: 0.95, mono: true, color: 'black' },
 ];
 
 export const URGENCY = [
@@ -221,3 +251,42 @@ export const URGENCY = [
   { id: 'soon', text: 'Could you have it ready in about six hours?', hours: 6, mult: 1.2, w: 3 },
   { id: 'rush', text: "It's urgent — I need it within four hours!", hours: 4, mult: 1.5, w: 1.5 },
 ];
+
+// why the customer came in; each shapes the request's targets, urgency, pay and wording
+export const SCENARIOS = [
+  { id: 'event', w: 5 },     // going to something and needs an outfit for it
+  { id: 'missing', w: 2 },   // lost / ruined a piece of clothing and needs a replacement fast
+  { id: 'bored', w: 2 },     // tired of their wardrobe, wants something unique
+  { id: 'newjob', w: 2 },    // starting a new job
+  { id: 'soiled', w: 0.8 },  // had an accident and needs new underwear
+];
+
+// new jobs: the look the workplace calls for (same fields as an occasion)
+export const JOBS = [
+  { text: 'a receptionist at a law firm', formal: 0.8, deco: 0.15, lux: 0.55, modest: 0.85, mono: true },
+  { text: 'a bank teller', formal: 0.75, deco: 0.1, lux: 0.5, modest: 0.85, mono: true },
+  { text: 'a junior accountant', formal: 0.7, deco: 0.1, lux: 0.45, modest: 0.85, mono: true },
+  { text: 'a hotel concierge', formal: 0.85, deco: 0.25, lux: 0.7, modest: 0.85, mono: true },
+  { text: 'a sales associate at a boutique', formal: 0.55, deco: 0.5, lux: 0.6, modest: 0.6 },
+  { text: 'a barista', formal: 0.15, deco: 0.25, lux: 0.25, modest: 0.65, tags: ['casual'] },
+  { text: 'a waiter at a fancy restaurant', formal: 0.8, deco: 0.15, lux: 0.55, modest: 0.85, mono: true, color: 'black' },
+  { text: 'a kindergarten teacher', formal: 0.3, deco: 0.4, lux: 0.25, modest: 0.85, colorful: true, tags: ['cute'] },
+  { text: 'a gallery curator', formal: 0.6, deco: 0.55, lux: 0.7, modest: 0.7 },
+  { text: 'a fitness instructor', formal: 0, deco: 0.3, lux: 0.3, modest: 0.35, tags: ['sporty', 'breathable'] },
+  { text: 'a landscape gardener', formal: 0, deco: 0.05, lux: 0.2, modest: 0.8, tags: ['sturdy'] },
+  { text: 'a radio DJ', formal: 0.2, deco: 0.6, lux: 0.4, modest: 0.5, tags: ['edgy'] },
+  { text: 'a news anchor', formal: 0.85, deco: 0.25, lux: 0.7, modest: 0.8 },
+  { text: 'a bartender at a jazz club', formal: 0.55, deco: 0.35, lux: 0.5, modest: 0.6, color: 'black' },
+  { text: 'a tour guide', formal: 0.2, deco: 0.2, lux: 0.3, modest: 0.75, tags: ['breathable'] },
+  { text: 'a stage magician’s assistant', formal: 0.4, deco: 0.85, lux: 0.6, modest: 0.3, colorful: true },
+  { text: 'a software engineer at a startup', formal: 0.2, deco: 0.15, lux: 0.35, modest: 0.7, tags: ['soft'] },
+  { text: 'an idol trainee', formal: 0.3, deco: 0.85, lux: 0.5, modest: 0.4, colorful: true, tags: ['cute'] },
+];
+
+// what went wrong with the piece that's missing ({n} is the garment, e.g. "trousers")
+export const MISHAPS = {
+  top: ['The airline lost my suitcase with every {n} I own in it', 'My dog chewed my only good {n} to shreds', 'I spilled red wine all down my {n}', 'My {n} got caught in a bike chain and tore right open'],
+  bottom: ['I split my {n} wide open bending down', 'The wind took my {n} off the washing line and dropped it in the river', 'My {n} snagged on a fence and ripped clean in half', 'The zip on my {n} burst and the whole thing fell apart'],
+  dress: ['My {n} got caught in a taxi door and tore', 'The dry cleaner lost my {n}', 'I sat on a freshly painted bench in my only {n}', 'My cat had kittens on my {n}'],
+  outer: ['Someone walked off with my {n} at a party', 'I left my {n} on the train', 'My {n} got singed at a bonfire', 'A seagull… ruined my {n}. Don’t ask'],
+};
