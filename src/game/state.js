@@ -27,13 +27,13 @@ export function newGame() {
 }
 
 // ---------------------------------------------------------------- serialisation
-function packBits(u8) {
+export function packBits(u8) {
   const out = new Uint8Array(Math.ceil(u8.length / 8));
   for (let i = 0; i < u8.length; i++) if (u8[i]) out[i >> 3] |= 1 << (i & 7);
   let s = ''; for (let i = 0; i < out.length; i += 0x8000) s += String.fromCharCode.apply(null, out.subarray(i, i + 0x8000));
   return btoa(s);
 }
-function unpackBits(b64, n) {
+export function unpackBits(b64, n) {
   const s = atob(b64); const u8 = new Uint8Array(n);
   for (let i = 0; i < n; i++) u8[i] = (s.charCodeAt(i >> 3) >> (i & 7)) & 1;
   return u8;

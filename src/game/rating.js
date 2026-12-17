@@ -1,7 +1,7 @@
 import { fabricById, threadById, ribbonById } from './data.js';
 import { rgb2hsl, hueDist, describeColor } from '../util/color.js';
 import { clamp } from '../util/rand.js';
-import { fabricHasTag } from './requests.js';
+import { fabricHasTag, UNDERWEAR_FROM } from './requests.js';
 
 // Measure the finished garment and compare it with the customer's request.
 export function measureGarment(g, refAreaByCat) {
@@ -65,7 +65,9 @@ export function rateCommission(req, m, minutesDone) {
   const t = req.targets;
   // category
   const cat = m.category;
-  if (cat !== req.category) {
+  if (req.category === 'underwear') {
+    if (!(UNDERWEAR_FROM[req.underKind] || []).includes(cat)) { score -= 35; notes.push({ w: 35, bad: true, text: `This isn't the ${req.noun} I asked for…` }); }
+  } else if (cat !== req.category) {
     const near = (cat === 'outer' && req.category === 'top') || (cat === 'top' && req.category === 'outer');
     score -= near ? 12 : 35;
     notes.push({ w: near ? 12 : 35, bad: true, text: near ? `I asked for a ${req.noun}, but this works.` : `This isn't the ${req.noun} I asked for…` });
@@ -135,9 +137,12 @@ export function bodyExposure(g) {
   const cat = g.template.category;
   const neck = (L.neck || L.head).y, hips = L.hips.y;
   const foot = L.leftFoot ? L.leftFoot.y : 0.08;
-  const wristX = L.leftHand ? Math.abs(L.leftHand.x) - 0.02 : 0.6;
+  let wristX = L.leftHand ? Math.abs(L.leftHand.x) - 0.02 : 0.6;
   let lo, hi;
-  if (cat === 'bottom') { lo = foot + 0.06; hi = hips + 0.06; }
+  // underwear is judged on the zone it is meant to cover: chest, or hips and seat
+  if (g.underKind === 'upper') { lo = hips + (neck - hips) * 0.42; hi = hips + (neck - hips) * 0.78; wristX = 0.17; }
+  else if (g.underKind === 'lower') { lo = hips - 0.16; hi = hips + 0.06; wristX = 0.2; }
+  else if (cat === 'bottom') { lo = foot + 0.06; hi = hips + 0.06; }
   else if (cat === 'dress') { lo = foot + 0.06; hi = neck - 0.02; }
   else if (cat === 'top' || cat === 'outer') { lo = hips - 0.06; hi = neck - 0.02; }
   else return null;

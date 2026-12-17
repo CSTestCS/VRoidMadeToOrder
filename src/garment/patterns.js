@@ -1,4 +1,5 @@
 import { MASK_RES } from './bake.js';
+import * as THREE from 'three';
 import { uid } from '../util/rand.js';
 
 // =============================================================================================
@@ -22,6 +23,72 @@ export function islandMap(template) {
     fillTri(map, ax, ay, bx, by, cx, cy, id);
   }
   template._islandMap = map;
+  return map;
+}
+
+// Left/right mirror of the pattern paper: for every texel on an island, the texel at the mirrored
+// spot on the body (or -1). Built once per template. Each vertex is reflected across the body's
+// centre plane (x = 0) and located on the surface; texels inside a triangle interpolate the
+// mirrored UVs of its corners.
+export function mirrorMap(template) {
+  if (template._mirrorMap) return template._mirrorMap;
+  const P = template.positions, U = template.uvs, I = template.indices, n = template.count;
+  const islands = islandMap(template);
+  // vertex -> incident triangles, and a spatial hash of vertices
+  const inc = Array.from({ length: n }, () => []);
+  for (let t = 0; t < I.length; t += 3) for (let k = 0; k < 3; k++) inc[I[t + k]].push(t);
+  const cell = 0.03, hash = new Map();
+  const hk = (x, y, z) => `${Math.floor(x / cell)},${Math.floor(y / cell)},${Math.floor(z / cell)}`;
+  for (let i = 0; i < n; i++) { const k = hk(P[i * 3], P[i * 3 + 1], P[i * 3 + 2]); if (!hash.has(k)) hash.set(k, []); hash.get(k).push(i); }
+  const tri = new THREE.Triangle(), q = new THREE.Vector3(), cp = new THREE.Vector3(), bc = new THREE.Vector3(), best = new THREE.Vector3();
+  const vA = new THREE.Vector3(), vB = new THREE.Vector3(), vC = new THREE.Vector3();
+  const mUV = new Float32Array(n * 2).fill(-1);
+  for (let i = 0; i < n; i++) {
+    q.set(-P[i * 3], P[i * 3 + 1], P[i * 3 + 2]);
+    // nearest vertices around the reflected point
+    let cand = [];
+    for (let r = 1; r <= 3 && !cand.length; r++) {
+      const cx = Math.floor(q.x / cell), cy = Math.floor(q.y / cell), cz = Math.floor(q.z / cell);
+      for (let dx = -r; dx <= r; dx++) for (let dy = -r; dy <= r; dy++) for (let dz = -r; dz <= r; dz++) { const l = hash.get(`${cx + dx},${cy + dy},${cz + dz}`); if (l) cand.push(...l); }
+    }
+    if (!cand.length) continue;
+    cand.sort((a, b) => ((P[a * 3] - q.x) ** 2 + (P[a * 3 + 1] - q.y) ** 2 + (P[a * 3 + 2] - q.z) ** 2) - ((P[b * 3] - q.x) ** 2 + (P[b * 3 + 1] - q.y) ** 2 + (P[b * 3 + 2] - q.z) ** 2));
+    let bestD = Infinity, bt = -1;
+    for (const v of cand.slice(0, 4)) for (const t of inc[v]) {
+      vA.fromArray(P, I[t] * 3); vB.fromArray(P, I[t + 1] * 3); vC.fromArray(P, I[t + 2] * 3);
+      tri.set(vA, vB, vC); tri.closestPointToPoint(q, cp);
+      const d = cp.distanceToSquared(q);
+      if (d < bestD) { bestD = d; bt = t; best.copy(cp); }
+    }
+    if (bt < 0 || bestD > 0.0009) continue;
+    vA.fromArray(P, I[bt] * 3); vB.fromArray(P, I[bt + 1] * 3); vC.fromArray(P, I[bt + 2] * 3);
+    THREE.Triangle.getBarycoord(best, vA, vB, vC, bc);
+    for (let c = 0; c < 2; c++) mUV[i * 2 + c] = bc.x * U[I[bt] * 2 + c] + bc.y * U[I[bt + 1] * 2 + c] + bc.z * U[I[bt + 2] * 2 + c];
+  }
+  const map = new Int32Array(R * R).fill(-1);
+  for (let t = 0; t < I.length; t += 3) {
+    const a = I[t], b = I[t + 1], c = I[t + 2];
+    if (mUV[a * 2] < 0 || mUV[b * 2] < 0 || mUV[c * 2] < 0) continue;
+    // the mirrored corners must land on one island, or interpolating between them is meaningless
+    const isl = k => islands[Math.min(R - 1, Math.floor(mUV[k * 2 + 1] * R)) * R + Math.min(R - 1, Math.floor(mUV[k * 2] * R))];
+    const ia = isl(a); if (!ia || ia !== isl(b) || ia !== isl(c)) continue;
+    const ax = U[a * 2] * R, ay = U[a * 2 + 1] * R, bx = U[b * 2] * R, by = U[b * 2 + 1] * R, cx = U[c * 2] * R, cy = U[c * 2 + 1] * R;
+    const area = (bx - ax) * (cy - ay) - (by - ay) * (cx - ax);
+    if (Math.abs(area) < 1e-9) continue;
+    const minX = Math.max(0, Math.floor(Math.min(ax, bx, cx))), maxX = Math.min(R - 1, Math.ceil(Math.max(ax, bx, cx)));
+    const minY = Math.max(0, Math.floor(Math.min(ay, by, cy))), maxY = Math.min(R - 1, Math.ceil(Math.max(ay, by, cy)));
+    for (let y = minY; y <= maxY; y++) for (let x = minX; x <= maxX; x++) {
+      const px = x + 0.5, py = y + 0.5;
+      const w0 = ((bx - px) * (cy - py) - (by - py) * (cx - px)) / area;
+      const w1 = ((cx - px) * (ay - py) - (cy - py) * (ax - px)) / area;
+      const w2 = 1 - w0 - w1;
+      if (w0 < -0.02 || w1 < -0.02 || w2 < -0.02) continue;
+      const mu = w0 * mUV[a * 2] + w1 * mUV[b * 2] + w2 * mUV[c * 2], mv = w0 * mUV[a * 2 + 1] + w1 * mUV[b * 2 + 1] + w2 * mUV[c * 2 + 1];
+      const mx = Math.floor(mu * R), my = Math.floor(mv * R);
+      if (mx >= 0 && my >= 0 && mx < R && my < R) map[y * R + x] = my * R + mx;
+    }
+  }
+  template._mirrorMap = map;
   return map;
 }
 

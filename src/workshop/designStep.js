@@ -1,9 +1,11 @@
 import * as THREE from 'three';
 import { h, toast, sliderRow, confirmBox } from '../util/dom.js';
 import { MASK_RES } from '../garment/bake.js';
-import { islandMap, pieceAt } from '../garment/patterns.js';
+import { islandMap, pieceAt, mirrorMap } from '../garment/patterns.js';
+import { dilate } from '../garment/bake.js';
 import { Garment } from './garment.js';
 import { CATEGORY_LABEL } from './labels.js';
+import { UNDERWEAR_FROM } from '../game/requests.js';
 import { roundRect } from '../engine/interact.js';
 import { threadById, ribbonById, buttonById, EMBROIDERY_MOTIFS, BORDER_STYLES, fabricById } from '../game/data.js';
 import { threadLabel, ribbonLabel, buttonLabel, CELL } from '../game/state.js';
@@ -40,7 +42,6 @@ export class DesignStep {
     this.ws = ws;
     this.tool = 'hand';
     this.brush = 0.035;
-    this.uvBrush = 14;
     this.neck = { width: 0.075 };
     this.tilt = 0;
     this.page = 0;
@@ -112,7 +113,8 @@ export class DesignStep {
 
   boardItems() {
     const ws = this.ws, want = ws.request.category;
-    const ok = c => c === want || (want === 'top' && c === 'outer') || (want === 'outer' && c === 'top') || (want === 'dress' && (c === 'top' || c === 'bottom'));
+    const under = want === 'underwear' ? UNDERWEAR_FROM[ws.request.underKind] || [] : null;
+    const ok = c => (under ? under.includes(c) : c === want || (want === 'top' && c === 'outer') || (want === 'outer' && c === 'top') || (want === 'dress' && (c === 'top' || c === 'bottom')));
     const items = [];
     for (const d of this.st.designs.filter(d => ok(d.category))) {
       const t = ws.game.templates.byId(d.templateId);
@@ -157,6 +159,7 @@ export class DesignStep {
     if (this.g && this.g.undo.length && !keep && !(await confirmBox('Take down this pattern?', 'Your changes to the current design will be lost.', 'Switch'))) return;
     if (this.g) this.g.dispose();
     ws.garment = new Garment(t, ws.customer);
+    ws.garment.underKind = ws.request.underKind || null;
     ws.garment.onMaskChange = () => { this.drawUV(); this.dirty(); };
     ws.spend(1);
     this.refreshBoard();
@@ -255,6 +258,13 @@ export class DesignStep {
     belt.appendChild(h('button', { class: 'tool' + (this.mirror ? ' held' : ''), title: 'Mirror: every tool also works on the other side of the body (hold Alt to flip for one action)', onclick: () => { this.mirror = !this.mirror; this.renderBelt(); this.drawOverlay(); } }, h('span', { class: 'ico' }, '🪞'), h('span', { class: 'lbl' }, this.mirror ? 'Mirror on' : 'Mirror off')));
     if (!this.decorating) belt.appendChild(h('button', { class: 'tool' + (this.addMode ? ' held' : ''), title: 'Add mode: chalk, scissors, point cut and hem line put fabric back instead of cutting it away', onclick: () => { this.addMode = !this.addMode; this.renderBelt(); this.drawOverlay(); this.ws.hint(this.addMode ? 'Add mode — cutting tools now put fabric back.' : 'Cut mode.'); } }, h('span', { class: 'ico' }, this.addMode ? '➕' : '➖'), h('span', { class: 'lbl' }, this.addMode ? 'Adding' : 'Cutting')));
     if (!this.decorating) {
+      const slider = (label, title, min, max, step, value, onInput) => {
+        const out = h('span', {}, '');
+        const inp = h('input', { type: 'range', min, max, step, value, oninput: e => { onInput(+e.target.value); out.textContent = ''; } });
+        return h('label', { class: 'bslider', title }, h('span', { class: 'lbl' }, label), inp);
+      };
+      belt.appendChild(slider('Brush', 'Chalk and add-back brush size (also the wheel); shared with the pattern paper', 0.5, 15, 0.5, +(this.brush * 100).toFixed(1), v => { this.brush = v / 100; this.drawOverlay(); }));
+      belt.appendChild(slider('Preview', 'How solid the hologram of the pattern looks', 0.3, 2.5, 0.05, this.ws.holoOpacity, v => { this.ws.holoOpacity = v; localStorage.setItem('vmto.holo', String(v)); if (this.g) this.g.holoMat.uniforms.uOpacity.value = v; }));
       belt.appendChild(h('button', { class: 'tool', title: 'Undo (Ctrl+Z)', onclick: () => this.g.doUndo() }, h('span', { class: 'ico' }, '↶'), h('span', { class: 'lbl' }, 'Undo')));
       belt.appendChild(h('button', { class: 'tool', title: 'Redo (Ctrl+Y)', onclick: () => this.g.doRedo() }, h('span', { class: 'ico' }, '↷'), h('span', { class: 'lbl' }, 'Redo')));
     } else {
@@ -410,9 +420,9 @@ export class DesignStep {
     const panel = h('div', { class: 'col' },
       h('div', { class: 'row' }, h('b', { class: 'grow' }, 'Pattern paper'), tb('uvBrushCut', '✂ Paint cut'), tb('uvBrushRestore', '✚ Restore'), tb('uvLassoCut', '⬠ Loop cut'), tb('uvLassoRestore', '⬠ Loop restore'),
         h('button', { class: 'small', title: 'Reset view', onclick: () => { this.uvView = { zoom: 1, ox: 0, oy: 0 }; this.drawUV(); } }, '⟲')),
-      sliderRow('Brush (px)', { min: 2, max: 80, step: 1, value: this.uvBrush, onInput: v => { this.uvBrush = v; } }),
+      sliderRow('Brush size (cm)', { min: 0.5, max: 15, step: 0.5, value: +(this.brush * 100).toFixed(1), onInput: v => { this.brush = v / 100; this.drawOverlay(); } }),
       box,
-      h('div', { class: 'muted' }, 'Wheel: zoom · right-drag: pan. Red = cut away. Outlines are UV islands; each visible island becomes a pattern piece.'));
+      h('div', { class: 'muted' }, 'Wheel: zoom · right-drag: pan. Red = cut away. Outlines are UV islands; each visible island becomes a pattern piece. The brush size is shared with the chalk on the body, and the mirror (🪞, Alt flips it) works here too.'));
     this.bindUV(c);
     requestAnimationFrame(() => this.drawUV());
     return panel;
@@ -489,14 +499,15 @@ export class DesignStep {
       c.setPointerCapture(e.pointerId);
       const [ux, uy, sx, sy] = toUV(e);
       if (e.button !== 0) { drag = { pan: true, sx, sy, ox: this.uvView.ox, oy: this.uvView.oy }; return; }
-      if (this.uvTool.startsWith('uvBrush')) { this.g.pushUndo(); drag = { brush: true }; this.uvPaint(ux, uy); }
-      else { this.uvLasso = [[ux, uy]]; drag = { lasso: true }; }
+      this._sc = this.g.scales();
+      if (this.uvTool.startsWith('uvBrush')) { this.g.pushUndo(); drag = { brush: true, mirror: this.mirrored(e) }; this.uvPaint(ux, uy, drag.mirror); }
+      else { this.uvLasso = [[ux, uy]]; drag = { lasso: true, mirror: this.mirrored(e) }; }
     });
     c.addEventListener('pointermove', e => {
       if (!drag) return;
       const [ux, uy, sx, sy] = toUV(e);
       if (drag.pan) { this.uvView.ox = drag.ox + sx - drag.sx; this.uvView.oy = drag.oy + sy - drag.sy; this.drawUV(); }
-      else if (drag.brush) this.uvPaint(ux, uy);
+      else if (drag.brush) this.uvPaint(ux, uy, drag.mirror);
       else if (drag.lasso) { this.uvLasso.push([ux, uy]); this.drawUV(); }
     });
     c.addEventListener('pointerup', () => {
@@ -507,6 +518,7 @@ export class DesignStep {
         const d = t.getImageData(0, 0, MASK_RES, MASK_RES).data;
         const cov = new Uint8Array(MASK_RES * MASK_RES);
         for (let i = 0; i < cov.length; i++) cov[i] = d[i * 4 + 3];
+        if (drag.mirror) this.mirrorCoverage(cov);
         this.g.applyCoverage(cov, this.uvTool === 'uvLassoCut' ? 'cut' : 'restore');
         this.ws.spend(1);
       }
@@ -515,12 +527,34 @@ export class DesignStep {
     });
   }
 
-  uvPaint(x, y) {
-    const r = this.uvBrush, m = this.g.mask, val = this.uvTool === 'uvBrushCut' ? 0 : 1;
+  // paint on the pattern paper; the brush is the same physical size as the chalk on the body
+  uvPaint(x, y, mirror = false) {
+    const map = islandMap(this.g.template);
+    const isl = map[Math.max(0, Math.min(MASK_RES - 1, Math.floor(y))) * MASK_RES + Math.max(0, Math.min(MASK_RES - 1, Math.floor(x)))];
+    const sc = (this._sc || (this._sc = this.g.scales()));
+    const su = isl && sc[isl - 1] && sc[isl - 1].su ? sc[isl - 1].su : 1;
+    const r = Math.max(1.5, this.brush / su * MASK_RES);
+    const m = this.g.mask, val = this.uvTool === 'uvBrushCut' ? 0 : 1;
+    const mm = mirror ? mirrorMap(this.g.template) : null;
     for (let yy = Math.max(0, Math.floor(y - r)); yy <= Math.min(MASK_RES - 1, y + r); yy++)
-      for (let xx = Math.max(0, Math.floor(x - r)); xx <= Math.min(MASK_RES - 1, x + r); xx++)
-        if ((xx - x) ** 2 + (yy - y) ** 2 <= r * r) m[yy * MASK_RES + xx] = val;
+      for (let xx = Math.max(0, Math.floor(x - r)); xx <= Math.min(MASK_RES - 1, x + r); xx++) {
+        if ((xx - x) ** 2 + (yy - y) ** 2 > r * r) continue;
+        const i = yy * MASK_RES + xx;
+        m[i] = val;
+        const j = mm ? mm[i] : -1;
+        if (j >= 0) for (const k of [j, j - 1, j + 1, j - MASK_RES, j + MASK_RES]) if (k >= 0 && k < m.length && map[k]) m[k] = val;
+      }
     this.g.syncMask();
+  }
+
+  // add the left/right mirror image of a pattern-paper coverage to it
+  mirrorCoverage(cov) {
+    const mm = mirrorMap(this.g.template), map = islandMap(this.g.template);
+    let add = new Uint8Array(cov.length);
+    for (let i = 0; i < cov.length; i++) if (cov[i] > 110 && mm[i] >= 0) add[mm[i]] = 255;
+    add = dilate(add, MASK_RES, 1);
+    for (let i = 0; i < cov.length; i++) if (add[i] && map[i] && add[i] > cov[i]) cov[i] = add[i];
+    return cov;
   }
 
   // ------------------------------------------------------------------ pointer on the body

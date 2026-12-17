@@ -7,7 +7,8 @@ import { SewStep } from './sewStep.js';
 import { DyeStep } from './dyeStep.js';
 import { measureGarment, rateCommission, refAreas } from '../game/rating.js';
 import { exportPNGs } from '../engine/storage.js';
-import { clockText } from '../game/state.js';
+import { clockText, packBits, unpackBits } from '../game/state.js';
+import { MASK_RES } from '../garment/bake.js';
 import { CATEGORY_LABEL } from './labels.js';
 import { uid } from '../util/rand.js';
 
@@ -25,6 +26,7 @@ export class Workshop {
     this.game = game; this.engine = game.engine; this.customer = customer; this.request = request;
     this.ia = game.interactor;
     this.baker = game.baker || (game.baker = new UVBaker(game.engine.renderer));
+    this.holoOpacity = +(localStorage.getItem('vmto.holo') || 1);
     this.garment = null;
     this.steps = { dais: new DesignStep(this), table: new CutStep(this), machine: new SewStep(this), pot: new DyeStep(this) };
     this.raycaster = new THREE.Raycaster();
@@ -32,7 +34,8 @@ export class Workshop {
     this.props.name = 'WorkshopProps';
   }
 
-  async enter() {
+  // saved: a commission from serialize() when continuing a saved game
+  async enter(saved = null) {
     const game = this.game, c = this.customer, shop = game.shop;
     shop.openCurtain(true);
     await fade(true);
@@ -50,7 +53,67 @@ export class Workshop {
     for (const s of Object.values(this.steps)) s.build && s.build();
     shop.openCurtain(false);
     await this.attach('dais');
+    if (saved) {
+      try { await this.restoreGarment(saved); } catch (e) { console.error(e); toast('Part of the saved commission could not be restored: ' + e.message, 'bad'); }
+      this.posed = !!saved.posed;
+      this.applyPose(0);
+      if (saved.station && saved.station !== 'dais') await this.goto(saved.station, true);
+    }
     await fade(false);
+    this.autosaveT = 0;
+  }
+
+  // ------------------------------------------------------------------ save / continue
+  // Everything needed to pick the commission up again after quitting: who the customer is (their
+  // model and random seed), the order, and the garment in whatever state it's in.
+  serialize() {
+    const c = this.customer, g = this.garment;
+    const out = {
+      v: 1, entryId: c.entry.id, seed: c.seed, name: c.name, request: this.request,
+      station: this.station || this.lastStation || 'dais', posed: !!this.posed,
+    };
+    if (g) {
+      out.garment = {
+        templateId: g.template.id, designId: g.designId || null, designName: g.designName || null,
+        morphs: { ...g.morphs }, mask: packBits(g.mask), stage: g.stage, sewn: g.sewn, thread: g.thread, stitchDyes: g.stitchDyes,
+        decals: g.decals, cutLines: g.cutLines,
+        pieces: g.pieces.map(p => {
+          const q = {};
+          for (const [k, v] of Object.entries(p)) if (!k.startsWith('_') && k !== 'bitmap') q[k] = v;
+          q.bitmap = packBits(p.bitmap);
+          return q;
+        }),
+      };
+    }
+    return out;
+  }
+
+  async restoreGarment(saved) {
+    const sg = saved.garment;
+    if (!sg) return;
+    const t = this.game.templates.byId(sg.templateId);
+    if (!t) throw new Error('the pattern template is missing');
+    const dais = this.steps.dais;
+    await dais.chooseTemplate(t, true);
+    const g = this.garment;
+    for (const [k, v] of Object.entries(sg.morphs || {})) g.setMorph(k, v);
+    g.designId = sg.designId; g.designName = sg.designName;
+    g.mask = unpackBits(sg.mask, MASK_RES * MASK_RES);
+    g.undo.length = 0;
+    g.stage = sg.stage || 'design'; g.sewn = !!sg.sewn; g.thread = sg.thread || null; g.stitchDyes = sg.stitchDyes || [];
+    g.decals = sg.decals || []; g.cutLines = sg.cutLines || [];
+    g.syncMask(); // before the pieces go back: a mask change on an uncut design clears them
+    g.pieces = (sg.pieces || []).map(q => ({ ...q, bitmap: unpackBits(q.bitmap, q.w * q.h) }));
+    g.refreshMaterial();
+    dais.buildHandles(); dais.renderBelt(); dais.renderDrawer(); dais.refreshBoard();
+    this.drawDock();
+  }
+
+  autosave(dt) {
+    this.autosaveT = (this.autosaveT || 0) + dt;
+    if (this.autosaveT < 45) return;
+    this.autosaveT = 0;
+    this.game.save();
   }
 
   // workroom UI, clock and keys (on entering, and on coming back from the shop)
@@ -61,7 +124,7 @@ export class Workshop {
     this.station = null;
     await this.goto(station, true);
     this._tick = dt => {
-      this.game.advance(dt / 5); this.updateClock();
+      this.game.advance(dt / 5); this.updateClock(); this.autosave(dt);
       // keep the ticket's hint markers current while it is unfolded
       this._tkT = (this._tkT || 0) + dt;
       if (this._tkT > 1.5) { this._tkT = 0; if (showMeters() && this.ticket && !this.ticket.classList.contains('mini')) this.drawTicket(); }
@@ -262,7 +325,7 @@ export class Workshop {
   }
 
   // customers stand naturally (their idle animation) unless asked to hold a T-pose
-  applyPose(fadeT = 0.4) { this.customer.anim.play(this.posed ? 'tpose' : 'idle', fadeT); }
+  applyPose(fadeT = 0.4) { this.customer.headLookOff = !!this.posed; this.customer.anim.play(this.posed ? 'tpose' : 'idle', fadeT); }
 
   // leave the commission as it is and go back out to the shop (to buy supplies, or just to look);
   // the customer waits on the dais and the curtain brings you back
@@ -279,7 +342,7 @@ export class Workshop {
     await fade(true);
     this.game.enterShop();
     await fade(false);
-    toast(`${this.customer.name} waits in the back room. Click the curtain to go back.`);
+    toast(`${this.customer.name} waits in the back room. Use “Back to the workroom” to return.`);
   }
 
   async resume() {
@@ -293,7 +356,9 @@ export class Workshop {
     const m = modal('Workroom', h('div', { class: 'col' },
       h('p', { class: 'muted' }, 'Keys 1–4 walk to a station. Right-drag looks around. Esc puts down the current tool.'),
       h('button', { class: 'primary', onclick: () => { m.close(); this.stepOut(); } }, 'Step out to the shop (keeps the commission)'),
+      h('button', { onclick: async () => { m.close(); await this.game.save(); toast('Saved — the commission is saved with the shop.', 'good'); } }, 'Save'),
       h('button', { onclick: () => { m.close(); this.game.settings(); } }, 'Settings'),
+      h('button', { onclick: () => { m.close(); this.game.quitToMenu(); } }, 'Save & quit to the main menu (keeps the commission)'),
       h('button', { class: 'danger', onclick: () => { m.close(); this.abandon(); } }, 'Give up this commission')), { width: 360 });
   }
 
@@ -327,7 +392,8 @@ export class Workshop {
     this.current = null;
     document.getElementById('ui').innerHTML = '';
     const c = this.customer;
-    c.dress(g.template.category);
+    // underwear is shown as it is (the customer stays undressed for the fitting); clothes go over it later
+    if (this.request.category !== 'underwear') c.dress(g.template.category);
     c.garmentMesh = g.mesh;
     c.anim.play('idle', 0);
     c.setExpression(res.mood, 0.9);
@@ -382,6 +448,7 @@ export class Workshop {
     this.engine.controls.enabled = false;
     await fade(true);
     if (!delivered) c.dress('none');
+    else if (this.request.category === 'underwear') { c.dress('none'); if (this.garment) this.garment.mesh.visible = false; }
     await game.customerLeaves(c, res);
   }
 }

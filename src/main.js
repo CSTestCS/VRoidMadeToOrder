@@ -44,6 +44,8 @@ class Game {
 
   // ================================================================== loading
   async boot() {
+    // closing the window: save first (the shop, and any commission in progress)
+    window.vmto?.onSaveBeforeQuit?.(async () => { if (this.state && this.mode !== 'menu') await this.save(); });
     const bar = h('div');
     const label = h('div', { class: 'muted' }, 'Starting…');
     mount(h('div', { class: 'screen menu-bg' }, h('div', { class: 'panel title-card' }, h('h1', {}, 'Made To Order'), h('div', { class: 'sub' }, 'a tailor’s shop for VRoid folk'), h('div', { class: 'progress' }, bar), label)));
@@ -262,6 +264,17 @@ class Game {
     const m = modal('Customers', body, { width: 620 });
   }
 
+  // make the surface under a point matte for a while; returns a function that puts it back
+  matteUnder(pos) {
+    const rc = new THREE.Raycaster(new THREE.Vector3(pos.x, pos.y + 1.5, pos.z), new THREE.Vector3(0, -1, 0), 0, 3);
+    const hit = rc.intersectObject(this.shop.root || this.engine.scene, true).find(h => h.object.isMesh && h.object.material && !h.object.material.isShaderMaterial);
+    if (!hit) return () => {};
+    const m = hit.object.material, saved = { roughness: m.roughness, metalness: m.metalness, clearcoat: m.clearcoat, envMapIntensity: m.envMapIntensity };
+    Object.assign(m, { roughness: Math.max(0.65, m.roughness ?? 0), metalness: Math.min(0.3, m.metalness ?? 0), envMapIntensity: 0.4 });
+    if (m.clearcoat !== undefined) m.clearcoat = 0;
+    return () => Object.assign(m, saved);
+  }
+
   async configureAvatar(entry) {
     this.mode = 'config';
     clearUI();
@@ -275,12 +288,18 @@ class Game {
     const anim = new Animator(vrm); anim.add('i', makeIdleClip(vrm, IDLE_STYLES[0])); anim.play('i', 0);
     const u = dt => anim.update(dt);
     this.engine.updaters.add(u);
-    const pos = this.shop.pt('Path_Counter');
+    // the preview stands on the fitting dais in the back room, in its underwear like a customer
+    const bodyPart = avatar.parts.find(p => p.cat === 'body');
+    const gender = entry.config.gender === 'male' || entry.config.gender === 'female' ? entry.config.gender : (bodyPart ? detectGender(avatar, bodyPart.mesh) : 'female');
+    try { await Customer.prototype.dressUnderwear.call({ avatar, gender, skinCol: null, seed: 7 }); } catch (e) { console.warn('preview underwear failed', e); }
+    const pos = this.shop.pt('Dais_Center');
     avatar.root.position.copy(pos);
-    avatar.root.rotation.y = Math.PI;
+    avatar.root.rotation.y = 0;
     this.engine.scene.add(avatar.root);
-    const target = new THREE.Vector3(pos.x, avatar.height * 0.55, pos.z);
-    this.engine.setView(new THREE.Vector3(pos.x + 0.6, avatar.height * 0.65, pos.z - 2.4), target);
+    // the polished brass dais would mirror the model right under its feet: matte it while previewing
+    const restoreDais = this.matteUnder(pos);
+    const target = new THREE.Vector3(pos.x + 0.35, pos.y + avatar.height * 0.5, pos.z);
+    this.engine.setView(new THREE.Vector3(pos.x + 0.75, pos.y + avatar.height * 0.6, pos.z + 2.9), target);
     this.engine.controls.target.copy(target);
     this.engine.controls.enabled = true;
     this.engine.controls.minDistance = 0.5; this.engine.controls.maxDistance = 5;
@@ -319,6 +338,7 @@ class Game {
       await fade(true);
       this.engine.updaters.delete(u);
       disposeAvatar(avatar);
+      restoreDais();
       this.engine.controls.enabled = false;
       await this.mainMenu();
       await fade(false);
@@ -332,7 +352,7 @@ class Game {
       h('label', { class: 'row' }, h('input', { type: 'checkbox', checked: !!entry.config.keepSkin, onchange: async e => {
         entry.config.keepSkin = e.target.checked;
         await this.saveAvatarLibrary();
-        this.engine.updaters.delete(u); disposeAvatar(avatar);
+        this.engine.updaters.delete(u); disposeAvatar(avatar); restoreDais();
         this.configureAvatar(entry);
       } }), ' Keep this model’s own skin texture (otherwise the shop’s standard skin is used, tinted per customer)'),
       h('div', { class: 'muted' }, 'Hover a part to show it alone. Set each part’s category: clothing parts are removed for fittings, and a finished garment replaces matching categories (dresses replace tops and bottoms). Parts set to the same item (e.g. a blazer and its collar) always share a colour; the preview colours each item differently.'),
@@ -400,6 +420,7 @@ class Game {
     this.shop.setSign(false, false);
     this.enterShop();
     await fade(false);
+    if (!fresh && this.state.commission) await this.restoreCommission(this.state.commission);
     if (fresh) modal('Welcome to your shop', h('div', { class: 'col' },
       h('p', {}, 'You’ve just opened a small tailoring shop with a little cheap fabric and $120.'),
       h('p', {}, 'Flip the sign in the window to OPEN to let customers in. Each wants something made — accept, take them to the back room, design the garment on them, cut the pattern pieces from your fabric, sew, dye and decorate, then deliver.'),
@@ -427,6 +448,8 @@ class Game {
     mount(h('div', { class: 'panel hud-top' }, this.hud.day, this.hud.time, this.hud.money, this.hud.sign));
     mount(h('button', { class: 'menu-knob', title: 'Menu (Esc)', onclick: () => this.pauseMenu() }, '☰'));
     this.hint = mount(h('div', { class: 'panel hint' }, ''));
+    // the curtained doorway isn't in view from the counter, so a waiting commission gets a button
+    if (this.workshop) mount(h('button', { class: 'primary back-to-work', title: 'Go back to the commission in the back room', onclick: e => { e.currentTarget.remove(); this.workshop.resume(); } }, `🧵 Back to the workroom — ${this.workshop.customer.name} is waiting`));
     this.refreshHUD();
   }
 
@@ -438,7 +461,7 @@ class Game {
     this.hud.money.textContent = fmtMoney(st.money);
     this.hud.sign.textContent = st.open ? '● Open' : '○ Closed';
     this.hud.sign.style.color = st.open ? 'var(--good)' : 'var(--bad)';
-    this.hint.textContent = this.workshop ? `${this.workshop.customer.name} is waiting in the back room — click the curtain to carry on with the commission.` : this.customer ? (this.reqCard ? `${this.customer.name} slides an order ticket across the counter.` : `${this.customer.name} is coming in…`) : st.open ? 'Waiting for customers… (the catalog and ledger are on the counter)' : st.minutes >= CLOSE_AT ? 'Closing time.' : 'Flip the sign in the window to OPEN to let customers in.';
+    this.hint.textContent = this.workshop ? `${this.workshop.customer.name} is waiting in the back room — use the button below (or the curtain) to carry on with the commission.` : this.customer ? (this.reqCard ? `${this.customer.name} slides an order ticket across the counter.` : `${this.customer.name} is coming in…`) : st.open ? 'Waiting for customers… (the catalog and ledger are on the counter)' : st.minutes >= CLOSE_AT ? 'Closing time.' : 'Flip the sign in the window to OPEN to let customers in.';
   }
 
   toggleSign() {
@@ -613,6 +636,50 @@ class Game {
     this.refreshHUD();
   }
 
+  // save the shop, with the commission in progress (if any) so Continue picks it up again
+  async save() {
+    if (!this.state) return;
+    try { this.state.commission = this.workshop ? this.workshop.serialize() : null; } catch (e) { console.error('commission not saved', e); }
+    await saveGame(this.state);
+  }
+
+  async restoreCommission(sc) {
+    const entry = this.avatars.find(a => a.id === sc.entryId);
+    if (!entry) { toast('The customer model for your saved commission is missing — the commission was dropped.', 'bad'); this.state.commission = null; return; }
+    try {
+      const mixamo = [];
+      for (const m of this.mixamo) { const b = await getFile(m.key); if (b) mixamo.push({ key: m.key, buffer: b, kind: m.kind }); }
+      const c = await Customer.create(this.engine, entry, (await this.buffer(entry)).slice(0), { shading: this.shading, mixamo, seed: sc.seed });
+      c.name = sc.name || c.name;
+      this.customer = c;
+      this.request = sc.request;
+      this.mode = 'workshop';
+      clearUI();
+      this.workshop = new Workshop(this, c, sc.request);
+      await this.workshop.enter(sc);
+      toast(`Back at work on ${c.name}’s commission.`, 'good');
+    } catch (e) {
+      console.error(e);
+      toast('The saved commission couldn’t be restored: ' + e.message, 'bad');
+    }
+  }
+
+  // save and go back to the title screen; an open commission is kept in the save
+  async quitToMenu() {
+    await this.save();
+    if (this.workshop || this.customer) {
+      // a commission or a customer at the counter: the simplest clean slate is a fresh page
+      await fade(true);
+      location.reload();
+      return;
+    }
+    await fade(true);
+    this.mode = 'menu';
+    this.state.open = false; this.shop.setSign(false, false);
+    await this.mainMenu();
+    await fade(false);
+  }
+
   // called by the workshop after delivery / giving up (the screen is faded to black)
   async customerLeaves(c, res) {
     const ws = this.workshop;
@@ -623,7 +690,7 @@ class Game {
     c.lookAt(null);
     c.anim.play('idle', 0);
     this.enterShop();
-    await saveGame(this.state);
+    await this.save();
     await fade(false);
     const mood = res.abandoned || res.stars <= 2 ? 'sad' : res.stars >= 4 ? 'happy' : null;
     if (mood && await c.loadMood(mood)) c.walkAnim = mood;
@@ -647,7 +714,7 @@ class Game {
       { width: 480, onClose: res, buttons: [{ label: 'Sleep — next day', class: 'primary' }] }));
     st.day++; st.minutes = OPEN_AT; st.open = false;
     this.shop.setSign(false, false);
-    await saveGame(st);
+    await this.save();
     toast(`Day ${st.day}. Saved.`, 'good');
     this.dayEnding = false;
     this.refreshHUD();
@@ -663,19 +730,13 @@ class Game {
   }
 
   pauseMenu() {
+    const waiting = this.customer && !this.workshop;
     const m = modal('Paused', h('div', { class: 'col' },
-      h('button', { onclick: async () => { await saveGame(this.state); toast('Saved.', 'good'); m.close(); } }, 'Save'),
+      h('button', { onclick: async () => { await this.save(); toast(this.workshop ? 'Saved, with the commission in progress.' : 'Saved.', 'good'); m.close(); } }, 'Save'),
       h('button', { onclick: () => { m.close(); this.settings(); } }, 'Settings'),
-      h('button', { onclick: async () => {
-        m.close();
-        if (this.customer) { toast('Finish with the customer first.'); return; }
-        await saveGame(this.state);
-        await fade(true);
-        this.mode = 'menu';
-        this.state.open = false; this.shop.setSign(false, false);
-        await this.mainMenu();
-        await fade(false);
-      } }, 'Save & return to main menu')), { width: 320 });
+      waiting ? h('p', { class: 'muted' }, `${this.customer.name} is at the counter; if you quit now they'll come back another time.`) : null,
+      h('button', { onclick: async () => { m.close(); await this.quitToMenu(); } }, this.workshop ? 'Save & return to main menu (keeps the commission)' : 'Save & return to main menu'),
+      h('button', { onclick: async () => { m.close(); await this.save(); if (window.vmto?.quit) window.vmto.quit(); else window.close(); } }, 'Save & quit the game')), { width: 340 });
   }
 }
 

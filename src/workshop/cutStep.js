@@ -122,7 +122,7 @@ export class CutStep {
     if (!this.rolls.length) ws.hint('You have no fabric — order some from the catalog in the shop.');
     else if (!this.roll) ws.hint('Click a bolt on the shelf to unroll it.');
     else if (g.allCut()) ws.hint('Every piece is cut! Take them to the sewing machine (3).');
-    else if (this.tool === 'scissors') ws.hint('Shears: click a piece on the cloth to cut it out · drag across any piece (on the cloth or in the pile) to split it · drag across the roll to cut off used cloth · Esc: put down');
+    else if (this.tool === 'scissors') ws.hint('Shears: click a piece on the cloth to cut it out · drag across any piece (on the cloth or in the pile) to split it along a straight horizontal or vertical line · drag across the roll to cut off used cloth · Esc: put down');
     else ws.hint('Drag paper pieces from the end of the table onto the cloth · right-click turns · wheel slides the roll · pick up the shears to cut');
   }
 
@@ -218,19 +218,29 @@ export class CutStep {
   }
 
   // pending pieces laid out at the end of the table
+  // pending pieces laid out in rows at one shared scale, so every piece keeps its true size relative
+  // to the others (a piece that is split doesn't appear to shrink)
   pileSlots() {
     const pend = this.g ? this.g.pieces.filter(p => p.status === 'pending') : [];
-    const slots = [];
-    const w = PILE.x1 - PILE.x0 - 20;
-    let y = PILE.y0 + 40;
-    const maxH = (PILE.y1 - PILE.y0 - 60) / Math.max(1, pend.length) - 10;
-    for (const p of pend) {
-      const ps = Math.min(w / p.widthM, Math.max(30, maxH) / p.heightM, this.scale());
-      const pw = p.widthM * ps, ph = p.heightM * ps;
-      slots.push({ p, x: PILE.x0 + 10 + (w - pw) / 2, y, w: pw, h: ph });
-      y += ph + 10;
-    }
-    return slots;
+    const W = PILE.x1 - PILE.x0 - 20, top = PILE.y0 + 40, H = PILE.y1 - 50 - top, gap = 10;
+    const layout = sc => {
+      const slots = []; let x = 0, y = 0, rowH = 0;
+      for (const p of pend) {
+        const pw = p.widthM * sc, ph = p.heightM * sc;
+        if (x > 0 && x + pw > W) { x = 0; y += rowH + gap; rowH = 0; }
+        slots.push({ p, x, y, w: pw, h: ph });
+        x += pw + gap; rowH = Math.max(rowH, ph);
+      }
+      return { slots, h: y + rowH };
+    };
+    const maxW = Math.max(0.01, ...pend.map(p => p.widthM));
+    let sc = Math.min(this.scale(), W / maxW), L = layout(sc);
+    for (let i = 0; i < 40 && L.h > H; i++) { sc *= 0.93; L = layout(sc); }
+    // centre each row
+    const rows = new Map();
+    for (const q of L.slots) { if (!rows.has(q.y)) rows.set(q.y, []); rows.get(q.y).push(q); }
+    for (const row of rows.values()) { const end = Math.max(...row.map(q => q.x + q.w)); for (const q of row) q.x += (W - end) / 2; }
+    return L.slots.map(q => ({ ...q, x: PILE.x0 + 10 + q.x, y: top + q.y }));
   }
 
   // ------------------------------------------------------------------ drawing
@@ -384,7 +394,12 @@ export class CutStep {
   drag(px) {
     if (!px) return;
     this.hover = px;
-    if (this.cutLine) { this.cutLine.b = px; this.draw(); return; }
+    if (this.cutLine) {
+      // shears cut straight: snapped to the horizontal or vertical, whichever is closer
+      const a = this.cutLine.a;
+      this.cutLine.b = Math.abs(px.x - a.x) >= Math.abs(px.y - a.y) ? { x: px.x, y: a.y } : { x: a.x, y: px.y };
+      this.draw(); return;
+    }
     if (this.dragging && this.onFabric(px)) {
       const f = this.toFabric(px);
       this.dragging.place.x = Math.round((f.x - this.dragOff.x) / CELL) * CELL;

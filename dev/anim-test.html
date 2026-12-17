@@ -1,0 +1,50 @@
+<!DOCTYPE html><html><head><base href="/"></head><body style="margin:0"><canvas id="c" width="1600" height="600"></canvas>
+<script type="module">
+// Retarget check: plays one built-in clip on a VRM, moves it at the clip's speed, measures how much
+// the planted foot slides, and renders several frames side by side (side view).
+import * as THREE from 'three';
+import { createAvatar } from '/src/engine/vrm.js';
+import { Animator, retargetMixamo, parseFBX } from '/src/engine/anim.js';
+import { builtinAnimBuffer } from '/src/game/anims.js';
+const q = new URLSearchParams(location.search);
+const which = q.get('m') || 'MikaOffice1', file = q.get('a') || 'GenericWalk', kind = q.get('k') || 'walk';
+const r = new THREE.WebGLRenderer({ canvas: document.getElementById('c'), antialias: true });
+r.outputColorSpace = THREE.SRGBColorSpace;
+const scene = new THREE.Scene(); scene.background = new THREE.Color(0x445566);
+scene.add(new THREE.HemisphereLight(0xffffff, 0x554433, 2)); const dl = new THREE.DirectionalLight(0xffffff, 2); dl.position.set(3, 2, 1); scene.add(dl);
+const grid = new THREE.GridHelper(20, 40); scene.add(grid);
+const buf = await (await fetch('/assets/vrm/' + which + '.vrm')).arrayBuffer();
+const fbx = parseFBX(file, await builtinAnimBuffer(file));
+const frames = +(q.get('n') || 6);
+const out = { frames: [] };
+const avs = [];
+for (let i = 0; i < frames; i++) {
+  const av = await createAvatar(buf.slice(0), {});
+  const clip = retargetMixamo(fbx, av.vrm, kind);
+  const an = new Animator(av.vrm); an.add('w', clip); an.play('w', 0);
+  scene.add(av.root);
+  avs.push({ av, an, clip });
+}
+const clip = avs[0].clip; out.speed = clip.userData.speed; out.duration = clip.duration; out.tracks = clip.tracks.length;
+// slide metric on avatar 0: walk along +Z (the model's forward) at clip speed
+const A = avs[0], hum = A.av.vrm.humanoid;
+const foot = s => hum.getRawBoneNode(s + 'Foot').getWorldPosition(new THREE.Vector3());
+const dt = 1 / 60; let prev = null; const slides = []; const hipsY = [];
+for (let k = 0; k < Math.round(clip.duration * 60) * 2; k++) {
+  A.av.root.position.z += (kind === 'walk' ? out.speed : 0) * dt;
+  A.an.update(dt); A.av.root.updateMatrixWorld(true);
+  const L = foot('left'), R = foot('right');
+  const low = L.y < R.y ? L : R;
+  if (prev && Math.abs(prev.side - (L.y < R.y ? 0 : 1)) === 0) slides.push(Math.hypot(low.x - prev.p.x, low.z - prev.p.z) / dt);
+  prev = { p: low.clone(), side: L.y < R.y ? 0 : 1 };
+  hipsY.push(hum.getRawBoneNode('hips').getWorldPosition(new THREE.Vector3()).y);
+}
+slides.sort((a, b) => a - b);
+out.plantedFootSpeedMedian = slides[Math.floor(slides.length / 2)];
+out.hipsBob = Math.max(...hipsY) - Math.min(...hipsY);
+// render: each avatar at a different phase, spread along x, seen from the side
+avs.forEach(({ av, an }, i) => { av.root.position.set((i - (frames - 1) / 2) * 0.9, 0, 0); an.update(0); an.mixer.setTime(i / frames * clip.duration); av.vrm.update(0); av.root.rotation.y = Math.PI / 2; });
+const cam = new THREE.PerspectiveCamera(25, 1600 / 600, 0.1, 50); cam.position.set(0, 0.9, 7); cam.lookAt(0, 0.8, 0);
+r.render(scene, cam);
+console.log("OUT " + JSON.stringify(out)); window.__done = true;
+</script></body></html>

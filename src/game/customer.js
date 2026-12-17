@@ -2,7 +2,7 @@ import * as THREE from 'three';
 import { createAvatar, applyShading, tintTexture, REPLACES, disposeAvatar } from '../engine/vrm.js';
 import { Animator, makeWalkClip, makeIdleClip, makePoseClip, WALK_STYLES, IDLE_STYLES, parseFBX, retargetMixamo } from '../engine/anim.js';
 import { captureRest } from '../garment/template.js';
-import { rand, pick, randi } from '../util/rand.js';
+import { rand, pick, randi, shuffle, withSeed } from '../util/rand.js';
 import { FEMALE_NAMES, MALE_NAMES, LAST_NAMES } from './data.js';
 import { chooseUnderwear, paintUnderwearSet, detectGender } from './underwear.js';
 import { builtinFor, builtinAnimBuffer, moodAnim } from './anims.js';
@@ -56,10 +56,15 @@ export async function overrideSkin(avatar) {
   }
 }
 
+const _lv = new THREE.Vector3(), _lp = new THREE.Vector3(), _lp2 = new THREE.Vector3(), _ld = new THREE.Vector3(), _cf = new THREE.Vector3();
+const _inv = new THREE.Matrix4(), _q = new THREE.Quaternion(), _q2 = new THREE.Quaternion();
+const _fwd1 = new THREE.Vector3(0, 0, 1), _fwd0 = new THREE.Vector3(0, 0, -1);
+
 // A customer: a randomised VRM avatar with walk/idle animations and simple path following.
 export class Customer {
-  static async create(engine, entry, buffer, { shading = 'pbr', mixamo = [] } = {}) {
+  static async create(engine, entry, buffer, { shading = 'pbr', mixamo = [], seed = Math.floor(Math.random() * 2 ** 31) } = {}) {
     const c = new Customer();
+    c.seed = seed; // everything random about this customer follows from it (saved with a commission)
     c.engine = engine;
     c.entry = entry;
     c.avatar = await createAvatar(buffer, entry.config || {});
@@ -67,10 +72,10 @@ export class Customer {
     const body = c.avatar.parts.find(p => p.cat === 'body');
     const cfgG = (entry.config || {}).gender;
     c.gender = cfgG === 'male' || cfgG === 'female' ? cfgG : (body ? detectGender(c.avatar, body.mesh) : 'female');
-    c.name = `${pick(c.gender === 'male' ? MALE_NAMES : FEMALE_NAMES)} ${pick(LAST_NAMES)}`;
+    c.name = withSeed(seed, () => `${pick(c.gender === 'male' ? MALE_NAMES : FEMALE_NAMES)} ${pick(LAST_NAMES)}`);
     c.shading = shading;
     if (!(entry.config || {}).keepSkin) await overrideSkin(c.avatar);
-    c.randomize();
+    withSeed(seed + 1, () => c.randomize());
     await c.dressUnderwear();
     // animations: the built-in Mixamo set (by gender) plus any clips imported from the main menu;
     // the procedural walk/idle only if none of those load
@@ -80,14 +85,17 @@ export class Customer {
     const fromUser = m => async () => retargetMixamo(parseFBX(m.key, m.buffer), vrm, m.kind);
     const walks = [...builtinFor(c.gender, 'walk').map(fromBuiltin), ...mixamo.filter(m => m.kind === 'walk').map(m => fromUser(m))];
     const idles = [...builtinFor(c.gender, 'idle').map(fromBuiltin), ...mixamo.filter(m => m.kind !== 'walk').map(m => fromUser(m))];
-    const tryMake = async list => { for (let i = 0; i < 4 && list.length; i++) { try { return await pick(list)(); } catch (e) { console.warn('animation failed', e); } } return null; };
-    c.walkClip = (await tryMake(walks)) || makeWalkClip(vrm, pick(WALK_STYLES));
-    c.idleClip = (await tryMake(idles)) || makeIdleClip(vrm, pick(IDLE_STYLES));
+    const tryMake = async list => { for (const f of list.slice(0, 4)) { try { return await f(); } catch (e) { console.warn('animation failed', e); } } return null; };
+    const [walkOrder, idleOrder, walkStyle, idleStyle] = withSeed(seed + 3, () => [shuffle(walks.slice()), shuffle(idles.slice()), pick(WALK_STYLES), pick(IDLE_STYLES)]);
+    c.walkClip = (await tryMake(walkOrder)) || makeWalkClip(vrm, walkStyle);
+    c.idleClip = (await tryMake(idleOrder)) || makeIdleClip(vrm, idleStyle);
     c.anim.add('walk', c.walkClip);
     c.anim.add('idle', c.idleClip);
     c.anim.add('pose', makePoseClip(vrm, 'apose'));
     c.anim.add('tpose', makePoseClip(vrm, 'tpose'));
     c.anim.play('idle', 0);
+    c.anim.afterMix = dt => c.headLook(dt);
+    c.lookAt(engine.camera); // customers keep an eye on you
     c.root = c.avatar.root;
     c.root.scale.setScalar(c.heightScale);
     engine.scene.add(c.root);
@@ -150,10 +158,10 @@ export class Customer {
   async dressUnderwear() {
     const body = this.avatar.parts.find(p => p.cat === 'body');
     const tex = body && body.mesh.material.map;
-    if (!tex || !tex.image || !tex.image.getContext) return;
+    if (!tex || !tex.image || !tex.image.width) return;
     const c = document.createElement('canvas'); c.width = tex.image.width; c.height = tex.image.height;
     c.getContext('2d').drawImage(tex.image, 0, 0);
-    this.underwear = chooseUnderwear(this.gender, this.skinCol);
+    this.underwear = withSeed(this.seed + 2, () => chooseUnderwear(this.gender, this.skinCol));
     await paintUnderwearSet(c, this.underwear);
     const t = tex.clone(); t.image = c; t.source = new THREE.TextureSource(c); t.needsUpdate = true;
     for (const m of new Set([body.mesh.material, body.mesh.userData.toonMat, body.mesh.userData.pbrMat].filter(Boolean))) {
@@ -215,7 +223,44 @@ export class Customer {
     if (name) this.expr[name] = w;
   }
 
-  lookAt(obj) { if (this.avatar.vrm.lookAt) this.avatar.vrm.lookAt.target = obj; }
+  // eyes follow the target; the neck and head also turn toward it (on top of the animation), within
+  // a natural range and smoothly. null looks straight ahead.
+  lookAt(obj) { this.lookTarget = obj; if (this.avatar.vrm.lookAt) this.avatar.vrm.lookAt.target = obj; }
+
+  headLook(dt) {
+    const vrm = this.avatar.vrm, hum = vrm.humanoid;
+    const want = this.lookTarget && !this.path && !this.headLookOff ? 1 : 0;   // not while walking somewhere or holding a pose
+    this._lookW = (this._lookW || 0) + (want - (this._lookW || 0)) * Math.min(1, dt * 3);
+    if (this._lookW < 0.01 || !this.lookTarget) {
+      for (const bone of ['neck', 'head']) { const n = hum.getNormalizedBoneNode(bone), u = n && n.userData; if (u && u._lookRes && n.quaternion.equals(u._lookRes)) { n.quaternion.copy(u._lookBase); u._lookRes = null; } }
+      return;
+    }
+    const target = this.lookTarget.getWorldPosition ? this.lookTarget.getWorldPosition(_lv) : _lv.copy(this.lookTarget);
+    const fwd = this.avatar.isV0 || (vrm.meta && vrm.meta.metaVersion === '0') ? _fwd0 : _fwd1;
+    for (const [bone, share] of [['neck', 0.4], ['head', 0.6]]) {
+      const n = hum.getNormalizedBoneNode(bone);
+      if (!n || !n.parent) continue;
+      // a clip that doesn't key this bone leaves last frame's turn in place: take it back off first
+      const u = n.userData;
+      if (u._lookRes && n.quaternion.equals(u._lookRes)) n.quaternion.copy(u._lookBase);
+      (u._lookBase || (u._lookBase = new THREE.Quaternion())).copy(n.quaternion);
+      n.parent.updateWorldMatrix(true, false);
+      n.updateMatrixWorld();
+      const from = n.getWorldPosition(_lp);
+      _inv.copy(n.parent.matrixWorld).invert();
+      const d = _ld.copy(target).applyMatrix4(_inv).sub(_lp2.copy(from).applyMatrix4(_inv)).normalize();
+      const cur = _cf.copy(fwd).applyQuaternion(n.quaternion);
+      _q.setFromUnitVectors(cur, d);
+      // past ~100° the target is behind: don't try
+      const ang = 2 * Math.acos(Math.min(1, Math.abs(_q.w)));
+      if (ang > 1.75) continue;
+      const max = 0.6; // ~35° in total
+      const k = Math.min(1, max / Math.max(1e-4, ang)) * share * this._lookW;
+      _q2.identity().slerp(_q, k);
+      n.quaternion.premultiply(_q2);
+      (u._lookRes || (u._lookRes = new THREE.Quaternion())).copy(n.quaternion);
+    }
+  }
 
   // ---------------------------------------------------------------- clothing state
   clothingParts() { return this.avatar.parts.filter(p => ['top', 'outer', 'bottom', 'dress', 'legwear', 'shoes', 'accessory'].includes(p.cat)); }

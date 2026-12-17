@@ -123,7 +123,7 @@ export function makePBR(src, role) {
   switch (role) {
     case 'skin': Object.assign(m, { roughness: 0.55, metalness: 0, sheen: 0.35, sheenRoughness: 0.6 }); m.sheenColor.set(0xffb8a0); break;
     case 'faceSkin': Object.assign(m, { roughness: 0.6, sheen: 0.3, sheenRoughness: 0.6 }); m.sheenColor.set(0xffb8a0); break;
-    case 'hair': Object.assign(m, { roughness: 0.42, sheen: 0.7, sheenRoughness: 0.3, anisotropy: 0.6 }); m.sheenColor.set(0xffffff); break;
+    case 'hair': Object.assign(m, { roughness: 0.72, specularIntensity: 0.35, sheen: 0.22, sheenRoughness: 0.65, anisotropy: 0.25 }); m.sheenColor.set(0xd8d0c8); break;
     case 'eye': Object.assign(m, { roughness: 0.3, clearcoat: 0.4, clearcoatRoughness: 0.2 }); break;
     case 'faceDetail': Object.assign(m, { roughness: 0.7 }); break;
     case 'glass': Object.assign(m, { roughness: 0.03, metalness: 0, transmission: 0.0, transparent: true, opacity: 0.25 }); break;

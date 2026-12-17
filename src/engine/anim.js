@@ -211,48 +211,120 @@ export function parseFBX(key, buffer) {
 // Retarget a parsed Mixamo FBX onto a VRM. Root motion is removed (the game moves the character)
 // and its forward speed is stored on clip.userData.speed.
 export function retargetMixamo(asset, vrm, kind) {
+  const S = sampleRig(asset);
+  const isV0 = vrm.meta && vrm.meta.metaVersion === '0';
+  // the asset faces +Z; VRM 0.x normalized rigs face -Z (a 180° turn about Y)
+  const flipQ = (q, out, o) => { out[o] = isV0 ? -q.x : q.x; out[o + 1] = q.y; out[o + 2] = isV0 ? -q.z : q.z; out[o + 3] = q.w; };
+  const hum = vrm.humanoid;
+  const v = new THREE.Vector3();
+  const nodeOf = b => hum.getNormalizedBoneNode(b);
+  // nearest ancestor of a normalized bone that is a humanoid bone the clip animates (VRM bones the
+  // clip lacks, such as an upper chest, stay at rest, so skipping them keeps world rotations right)
+  const boneOfNode = new Map();
+  for (const bn of Object.keys(hum.humanBones)) { const n = hum.getNormalizedBoneNode(bn); if (n) boneOfNode.set(n, bn); }
+  const parentBone = b => {
+    for (let p = nodeOf(b).parent; p; p = p.parent) { const bn = boneOfNode.get(p); if (bn && S.deltas[bn]) return bn; }
+    return null;
+  };
+  const tracks = [];
+  const qa = new THREE.Quaternion(), qp = new THREE.Quaternion();
+  for (const [bone, deltas] of Object.entries(S.deltas)) {
+    const node = nodeOf(bone);
+    if (!node) continue;
+    const pb = bone === 'hips' ? null : parentBone(bone);
+    const vals = new Float32Array(S.times.length * 4);
+    for (let f = 0; f < S.times.length; f++) {
+      qa.fromArray(deltas, f * 4);
+      if (pb) qa.premultiply(qp.fromArray(S.deltas[pb], f * 4).invert());
+      flipQ(qa, vals, f * 4);
+    }
+    tracks.push(new THREE.QuaternionKeyframeTrack(`${node.name}.quaternion`, S.times, vals));
+  }
+  // hips translation: the rig's hip movement scaled to this model's hip height, on top of its rest position
+  const hipsNode = nodeOf('hips');
+  const vrmHipsY = hipsNode.getWorldPosition(v).y - vrm.scene.getWorldPosition(new THREE.Vector3()).y;
+  const scale = vrmHipsY / S.hipsRestY;
+  const rest = hipsNode.position.clone();
+  const n = S.times.length, hp = S.hipsPos;
+  // remove the travel: in-place clips have none, root-motion clips lose their straight-line drift
+  const dx = hp[(n - 1) * 3] - hp[0], dz = hp[(n - 1) * 3 + 2] - hp[2];
+  const pos = new Float32Array(n * 3);
+  for (let f = 0; f < n; f++) {
+    const k = n > 1 ? f / (n - 1) : 0;
+    let x = hp[f * 3] - hp[0] - dx * k, y = hp[f * 3 + 1] - S.hipsRestY, z = hp[f * 3 + 2] - hp[2] - dz * k;
+    if (isV0) { x = -x; z = -z; }
+    pos[f * 3] = rest.x + x * scale; pos[f * 3 + 1] = rest.y + y * scale; pos[f * 3 + 2] = rest.z + z * scale;
+  }
+  tracks.push(new THREE.VectorKeyframeTrack(`${hipsNode.name}.position`, S.times, pos));
+  // walking speed: root motion if the clip travels, otherwise how fast the planted foot slides back
+  const travel = Math.hypot(dx, dz) / Math.max(0.01, S.duration);
+  const speed = (travel > 20 ? travel : S.footSpeed) * scale;
+  const clip = new THREE.AnimationClip('mixamo_' + kind, S.duration, tracks);
+  clip.userData = { kind, speed: kind === 'walk' && speed > 0.25 && speed < 3 ? speed : 1.1, label: 'Mixamo' };
+  return clip;
+}
+
+// Play the clip on the source rig and record, per frame, each humanoid bone's world rotation
+// relative to its rest (bind) pose, plus the hips' world position. Working in world space means it
+// doesn't matter which bone in the source hierarchy carries the motion (VRoid rigs from Mixamo put
+// the pelvis motion on a "Root" bone above J_Bip_C_Hips, for instance).
+function sampleRig(asset) {
+  if (asset.userData.__sampled) return asset.userData.__sampled;
   const src = asset.animations.find(a => a.name === 'mixamo.com') || asset.animations[0];
   if (!src) throw new Error('No animation in FBX');
-  const tracks = [];
-  const restRotInv = new THREE.Quaternion(), parentRestWorld = new THREE.Quaternion(), qa = new THREE.Quaternion();
-  const v = new THREE.Vector3();
-  const hipsObj = asset.getObjectByName('mixamorigHips') || asset.getObjectByName('J_Bip_C_Hips');
-  if (!hipsObj) throw new Error('Not a Mixamo or VRoid rig (no hips bone)');
-  const motionHipsHeight = hipsObj.position.y;
-  const vrmHipsY = vrm.humanoid.getNormalizedBoneNode('hips').getWorldPosition(v).y;
-  const vrmRootY = vrm.scene.getWorldPosition(v).y;
-  const scale = Math.abs(vrmHipsY - vrmRootY) / motionHipsHeight;
-  const isV0 = vrm.meta && vrm.meta.metaVersion === '0';
-  let speed = 0;
-  for (const track of src.tracks) {
-    const [rig, prop] = track.name.split('.');
-    const bone = MIXAMO_MAP[rig];
-    const node = bone && vrm.humanoid.getNormalizedBoneNode(bone);
-    const rigNode = asset.getObjectByName(rig);
-    if (!node || !rigNode) continue;
-    rigNode.getWorldQuaternion(restRotInv).invert();
-    rigNode.parent.getWorldQuaternion(parentRestWorld);
-    if (track instanceof THREE.QuaternionKeyframeTrack) {
-      const vals = track.values.slice();
-      for (let i = 0; i < vals.length; i += 4) {
-        qa.fromArray(vals, i).premultiply(parentRestWorld).multiply(restRotInv).toArray(vals, i);
-      }
-      tracks.push(new THREE.QuaternionKeyframeTrack(`${node.name}.quaternion`, track.times, vals.map((x, i) => (isV0 && i % 2 === 0 ? -x : x))));
-    } else if (track instanceof THREE.VectorKeyframeTrack && bone === 'hips') {
-      const vals = track.values.map((x, i) => (isV0 && i % 3 !== 1 ? -x : x) * scale);
-      const n = vals.length / 3;
-      if (n > 1) {
-        const dz = vals[(n - 1) * 3 + 2] - vals[2], dx = vals[(n - 1) * 3] - vals[0];
-        speed = Math.hypot(dx, dz) / Math.max(0.01, src.duration);
-      }
-      const x0 = vals[0], z0 = vals[2];
-      for (let i = 0; i < n; i++) { vals[i * 3] = kind === 'walk' ? 0 : vals[i * 3] - x0; vals[i * 3 + 2] = kind === 'walk' ? 0 : vals[i * 3 + 2] - z0; }
-      tracks.push(new THREE.VectorKeyframeTrack(`${node.name}.position`, track.times, vals));
-    }
+  const bones = {};
+  asset.traverse(o => { const b = MIXAMO_MAP[o.name]; if (b && !bones[b]) bones[b] = o; });
+  if (!bones.hips) throw new Error('Not a Mixamo or VRoid rig (no hips bone)');
+  asset.updateMatrixWorld(true);
+  const rootInv = new THREE.Matrix4().copy(asset.matrixWorld).invert();
+  const wq = o => { const m = new THREE.Matrix4().multiplyMatrices(rootInv, o.matrixWorld); const q = new THREE.Quaternion(); m.decompose(new THREE.Vector3(), q, new THREE.Vector3()); return q; };
+  const wp = o => new THREE.Vector3().setFromMatrixPosition(new THREE.Matrix4().multiplyMatrices(rootInv, o.matrixWorld));
+  const restInv = {};
+  for (const [b, o] of Object.entries(bones)) restInv[b] = wq(o).invert();
+  const hipsRestY = wp(bones.hips).y;
+  // remember the bind pose so the shared, cached asset can be put back afterwards
+  const saved = [];
+  asset.traverse(o => saved.push([o, o.position.clone(), o.quaternion.clone(), o.scale.clone()]));
+  const fps = 30, n = Math.max(2, Math.round(src.duration * fps) + 1);
+  const times = new Float32Array(n);
+  const deltas = {};
+  for (const b of Object.keys(bones)) deltas[b] = new Float32Array(n * 4);
+  const hipsPos = new Float32Array(n * 3);
+  const feet = [bones.leftFoot, bones.rightFoot].filter(Boolean);
+  const footP = feet.map(() => []);
+  const mixer = new THREE.AnimationMixer(asset);
+  const action = mixer.clipAction(src);
+  action.play();
+  for (let f = 0; f < n; f++) {
+    const t = Math.min(src.duration, f / fps);
+    times[f] = t;
+    mixer.setTime(t);
+    asset.updateMatrixWorld(true);
+    for (const [b, o] of Object.entries(bones)) wq(o).multiply(restInv[b]).toArray(deltas[b], f * 4);
+    wp(bones.hips).toArray(hipsPos, f * 3);
+    feet.forEach((o, i) => footP[i].push(wp(o)));
   }
-  const clip = new THREE.AnimationClip('mixamo_' + kind, src.duration, tracks);
-  clip.userData = { kind, speed: speed > 0.2 ? speed : 1.1, label: 'Mixamo' };
-  return clip;
+  mixer.stopAllAction(); mixer.uncacheRoot(asset);
+  for (const [o, p, q, s] of saved) { o.position.copy(p); o.quaternion.copy(q); o.scale.copy(s); }
+  asset.updateMatrixWorld(true);
+  // keep quaternion signs continuous so interpolation never takes the long way round
+  for (const d of Object.values(deltas)) for (let f = 1; f < n; f++) {
+    let dot = 0; for (let k = 0; k < 4; k++) dot += d[f * 4 + k] * d[(f - 1) * 4 + k];
+    if (dot < 0) for (let k = 0; k < 4; k++) d[f * 4 + k] *= -1;
+  }
+  // planted-foot speed: each frame, the lower foot moves back under the body at walking speed
+  let footSpeed = 0;
+  if (feet.length === 2) {
+    const sp = [];
+    for (let f = 1; f < n; f++) {
+      const i = footP[0][f].y < footP[1][f].y ? 0 : 1;
+      const dz = footP[i][f].z - footP[i][f - 1].z, dt = times[f] - times[f - 1];
+      if (dt > 0) sp.push(-dz / dt);
+    }
+    sp.sort((a, b) => a - b);
+    footSpeed = Math.max(0, sp[Math.floor(sp.length / 2)] || 0);
+  }
+  return (asset.userData.__sampled = { times, deltas, hipsPos, hipsRestY, duration: src.duration, footSpeed });
 }
 
 // ---------------------------------------------------------------- per-avatar animator
@@ -275,6 +347,7 @@ export class Animator {
   speedOf(name) { return this.actions[name]?.clip.userData.speed || 1.2; }
   update(dt) {
     this.mixer.update(dt);
+    if (this.afterMix) this.afterMix(dt); // layered on top of the clip (e.g. turning the head to look)
     // blinking
     const em = this.vrm.expressionManager;
     if (em) {

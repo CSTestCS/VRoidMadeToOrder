@@ -1,7 +1,7 @@
 import * as THREE from 'three';
 import { MASK_RES } from './bake.js';
 import { getFabricTile, heightToNormal } from './fabricTex.js';
-import { distanceInside, contours, seamRaster, pieceAt } from './patterns.js';
+import { distanceInside, contours, seamRaster, pieceAt, islandMap } from './patterns.js';
 import { fabricById, threadById, ribbonById, buttonById } from '../game/data.js';
 import { fromHex, hex } from '../util/color.js';
 
@@ -391,6 +391,7 @@ export function composeGarment(g) {
   dctx.drawImage(albedo, 0, 0);
   dctx.globalCompositeOperation = 'source-over';
   actx.drawImage(decal, 0, 0);
+  padIslands(albedo, islandMap(T));
 
   // --- normal = fabric weave normal ⊕ height-field detail
   const hd = hctx.getImageData(0, 0, OUT, OUT).data;
@@ -409,6 +410,44 @@ export function composeGarment(g) {
   }
   nctx.putImageData(nd, 0, 0);
   return { albedo, normal, orm, sheen, seams };
+}
+
+// Bleed colour (and full opacity) outward past the UV islands' edges, as painted textures have.
+// Without it, texture filtering at a UV seam mixes in the transparent outside and the alpha test
+// opens a crack along the seam. Only texels outside every island are touched, so cuts the player
+// made inside an island stay exactly where they are.
+function padIslands(canvas, map, passes = 8) {
+  const ctx = canvas.getContext('2d');
+  const W = canvas.width, H = canvas.height, sc = MASK_RES / W;
+  const img = ctx.getImageData(0, 0, W, H), d = img.data;
+  const outside = new Uint8Array(W * H);
+  for (let y = 0; y < H; y++) { const my = Math.floor(y * sc) * MASK_RES; for (let x = 0; x < W; x++) outside[y * W + x] = map[my + Math.floor(x * sc)] ? 0 : 1; }
+  // texels on an island's rim: fully opaque if they have any fabric
+  for (let y = 1; y < H - 1; y++) for (let x = 1; x < W - 1; x++) {
+    const i = y * W + x;
+    if (outside[i] || !d[i * 4 + 3]) continue;
+    if (outside[i - 1] || outside[i + 1] || outside[i - W] || outside[i + W]) d[i * 4 + 3] = 255;
+  }
+  for (let i = 0; i < W * H; i++) if (outside[i] && d[i * 4 + 3]) d[i * 4 + 3] = 255;
+  let front = [];
+  for (let y = 1; y < H - 1; y++) for (let x = 1; x < W - 1; x++) { const i = y * W + x; if (outside[i] && !d[i * 4 + 3] && (d[(i - 1) * 4 + 3] || d[(i + 1) * 4 + 3] || d[(i - W) * 4 + 3] || d[(i + W) * 4 + 3])) front.push(i); }
+  for (let k = 0; k < passes && front.length; k++) {
+    const filled = [];
+    for (const i of front) {
+      if (d[i * 4 + 3]) continue;
+      for (const j of [i - 1, i + 1, i - W, i + W]) {
+        if (j < 0 || j >= W * H || d[j * 4 + 3] !== 255) continue;
+        d[i * 4] = d[j * 4]; d[i * 4 + 1] = d[j * 4 + 1]; d[i * 4 + 2] = d[j * 4 + 2];
+        filled.push(i);
+        break;
+      }
+    }
+    for (const i of filled) d[i * 4 + 3] = 255;
+    const next = [];
+    for (const i of filled) for (const j of [i - 1, i + 1, i - W, i + W]) if (j >= 0 && j < W * H && outside[j] && !d[j * 4 + 3]) next.push(j);
+    front = next;
+  }
+  ctx.putImageData(img, 0, 0);
 }
 
 function nearestPiece(pieces, [x, y]) {

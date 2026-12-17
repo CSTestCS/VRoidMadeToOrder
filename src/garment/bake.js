@@ -177,7 +177,7 @@ export function dilate(a, res, n) {
 // ------------------------------------------------------------------ hologram material
 export function hologramMaterial(maskTexture) {
   return new THREE.ShaderMaterial({
-    uniforms: { uMask: { value: maskTexture }, uTime: { value: 0 }, uColor: { value: new THREE.Color(0x5ee7ff) }, uShowCut: { value: 1 } },
+    uniforms: { uMask: { value: maskTexture }, uTime: { value: 0 }, uColor: { value: new THREE.Color(0x5ee7ff) }, uShowCut: { value: 1 }, uOpacity: { value: +(localStorage.getItem('vmto.holo') || 1) } },
     vertexShader: /* glsl */`
       #include <common>
       #include <morphtarget_pars_vertex>
@@ -200,7 +200,7 @@ export function hologramMaterial(maskTexture) {
         gl_Position = projectionMatrix * mv;
       }`,
     fragmentShader: /* glsl */`
-      uniform sampler2D uMask; uniform float uTime; uniform vec3 uColor; uniform float uShowCut;
+      uniform sampler2D uMask; uniform float uTime; uniform vec3 uColor; uniform float uShowCut; uniform float uOpacity;
       varying vec2 vUv; varying vec3 vN; varying vec3 vView; varying float vY;
       void main() {
         float m = texture2D(uMask, vUv).r;
@@ -213,7 +213,7 @@ export function hologramMaterial(maskTexture) {
           return;
         }
         float a = 0.14 + 0.42 * fres + 0.05 * scan + 0.12 * min(grid, 1.0);
-        gl_FragColor = vec4(uColor * (0.45 + 0.35 * fres) + vec3(0.08) * scan, a);
+        gl_FragColor = vec4(uColor * (0.45 + 0.35 * fres) + vec3(0.08) * scan, clamp(a * uOpacity, 0.0, 0.97));
       }`,
     transparent: true, depthWrite: false, side: THREE.DoubleSide, blending: THREE.NormalBlending,
   });

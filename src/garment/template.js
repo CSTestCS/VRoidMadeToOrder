@@ -437,12 +437,31 @@ export class GarmentTemplate {
   }
 
   // Build a SkinnedMesh of this garment fitted to and bound on the avatar's skeleton.
+  // normals averaged over coincident vertices (UV seams split vertices; their normals can differ)
+  weldedNormals() {
+    if (this._weldN) return this._weldN;
+    const P = this.positions, N = this.normals, n = this.count;
+    const key = i => `${Math.round(P[i * 3] * 1e4)},${Math.round(P[i * 3 + 1] * 1e4)},${Math.round(P[i * 3 + 2] * 1e4)}`;
+    const groups = new Map();
+    for (let i = 0; i < n; i++) { const k = key(i); let g = groups.get(k); if (!g) groups.set(k, g = []); g.push(i); }
+    const out = new Float32Array(N);
+    for (const g of groups.values()) {
+      if (g.length < 2) continue;
+      let x = 0, y = 0, z = 0;
+      for (const i of g) { x += N[i * 3]; y += N[i * 3 + 1]; z += N[i * 3 + 2]; }
+      const l = Math.hypot(x, y, z) || 1;
+      for (const i of g) { out[i * 3] = x / l; out[i * 3 + 1] = y / l; out[i * 3 + 2] = z / l; }
+    }
+    return (this._weldN = out);
+  }
+
   buildMesh(avatar, material) {
     let fit = this._fitCache.get(avatar);
     if (!fit) {
       const { disp, valid } = this.bodyDisplacement(avatar);
       const pos = new Float32Array(this.positions);
       const K = this.K || 0;
+      const clearN = this.weldedNormals();
       for (let i = 0; i < this.count; i++) {
         let dx = 0, dy = 0, dz = 0, ws = 0;
         for (let k = 0; k < K; k++) {
@@ -452,7 +471,8 @@ export class GarmentTemplate {
         }
         if (ws > 0) { pos[i * 3] += dx / ws; pos[i * 3 + 1] += dy / ws; pos[i * 3 + 2] += dz / ws; }
         // a few mm of clearance so skin doesn't poke through while animating
-        pos[i * 3] += this.normals[i * 3] * 0.004; pos[i * 3 + 1] += this.normals[i * 3 + 1] * 0.004; pos[i * 3 + 2] += this.normals[i * 3 + 2] * 0.004;
+        // (along the normal averaged over vertices at the same spot, so the two sides of a UV seam move together)
+        pos[i * 3] += clearN[i * 3] * 0.004; pos[i * 3 + 1] += clearN[i * 3 + 1] * 0.004; pos[i * 3 + 2] += clearN[i * 3 + 2] * 0.004;
       }
       // bones
       const bones = [], boneMap = new Map(), remap = new Uint16Array(this.boneInfo.length);

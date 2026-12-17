@@ -128,12 +128,16 @@ table.inv td, table.inv th { border-bottom: 1px solid #e2d3b8; padding: 4px 6px;
 .ws-clock { position: fixed; top: 10px; left: 50%; transform: translateX(-50%); padding: 6px 16px; border-radius: 18px; background: rgba(32,22,14,0.82); color: #fbecd2; font-size: 14px; }
 .hint { color: var(--ink); }
 #ui .hint { bottom: 92px; }
+.back-to-work { position: fixed; bottom: 52px; left: 50%; transform: translateX(-50%); padding: 10px 18px; font-size: 15px; }
 
 /* tool belt (bottom left): leather strip with big tools */
 .belt { position: fixed; left: 12px; top: 50%; transform: translateY(-50%); display: flex; flex-direction: column; align-items: flex-start; gap: 4px; padding: 8px 6px; max-height: calc(100vh - 180px); flex-wrap: wrap;
   border-radius: 12px; background: repeating-linear-gradient(90deg, #6b4428 0 3px, #714a2c 3px 6px); border: 2px solid #3a2414;
   box-shadow: inset 0 0 0 2px rgba(255,220,160,0.15), var(--shadow); }
 .belt:empty { display: none; }
+.belt .bslider { display: flex; flex-direction: column; align-items: center; width: 58px; padding: 3px 2px; background: linear-gradient(#f4e8d2, #dccaa8); border-radius: 9px; }
+.belt .bslider .lbl { font-size: 11px; }
+.belt .bslider input { width: 54px; margin: 2px 0 0; }
 .belt .tool { display: flex; flex-direction: column; align-items: center; width: 58px; padding: 4px 2px; background: linear-gradient(#f4e8d2, #dccaa8); border-radius: 9px; transition: transform 0.12s; }
 .belt .tool .ico { font-size: 22px; line-height: 1.15; }
 .belt .tool .lbl { font-size: 10px; }

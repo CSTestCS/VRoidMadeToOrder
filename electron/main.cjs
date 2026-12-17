@@ -33,6 +33,19 @@ function createWindow() {
       app.quit();
     }, 1000);
   }
+  // closing the window lets the game save first (an open commission included); if the page
+  // doesn't answer within a few seconds the window closes anyway
+  let saving = false, closing = false;
+  win.on('close', e => {
+    if (closing || process.env.VMTO_SMOKE) return;
+    e.preventDefault();
+    if (saving) return;
+    saving = true;
+    const done = () => { closing = true; win.close(); };
+    const t = setTimeout(done, 4000);
+    ipcMain.once('saved-for-quit', () => { clearTimeout(t); done(); });
+    win.webContents.send('save-before-quit');
+  });
   win.webContents.on('before-input-event', (e, input) => {
     if (input.type === 'keyDown' && input.key === 'F11') win.setFullScreen(!win.isFullScreen());
     if (input.type === 'keyDown' && input.key === 'F12') win.webContents.toggleDevTools();
