@@ -657,10 +657,13 @@ export class DesignStep {
     root.updateMatrixWorld(true); camera.updateMatrixWorld();
     const M = root.matrixWorld.clone().multiply(new THREE.Matrix4().makeScale(-1, 1, 1)).multiply(root.matrixWorld.clone().invert());
     const c = camera.clone();
-    c.matrixAutoUpdate = false;
+    // set the matrices directly and freeze them: three's Camera.updateMatrixWorld strips scale from
+    // the view matrix, which would silently undo the reflection
+    c.matrixAutoUpdate = false; c.matrixWorldAutoUpdate = false;
     c.matrix.copy(M.multiply(camera.matrixWorld));
-    c.matrixWorldNeedsUpdate = true;
-    c.updateMatrixWorld(true);
+    c.matrixWorld.copy(c.matrix);
+    c.matrixWorldInverse.copy(c.matrix).invert();
+    c.updateMatrixWorld = () => {};
     return c;
   }
 
