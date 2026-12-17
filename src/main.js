@@ -229,6 +229,8 @@ class Game {
       h('label', {}, 'Graphics quality (low disables ambient occlusion and bloom) '), q,
       h('label', {}, 'Customer shading '), s,
       h('label', {}, h('input', { type: 'checkbox', checked: (localStorage.getItem('vmto.meters') || 'on') === 'on', onchange: e => { localStorage.setItem('vmto.meters', e.target.checked ? 'on' : 'off'); if (this.workshop) this.workshop.drawTicket(); } }), ' Order hints: mark how close your garment is on the order ticket’s scales'),
+      h('label', {}, 'Brightness '),
+      h('input', { type: 'range', min: 0.5, max: 1.5, step: 0.05, value: +(localStorage.getItem('vmto.brightness') || 1), oninput: e => this.engine.setBrightness(+e.target.value) }),
       h('label', {}, 'Lamp glow (bloom) '),
       h('select', { onchange: e => this.engine.setBloom(e.target.value) }, [['off', 'Off'], ['subtle', 'Subtle'], ['normal', 'Strong']].map(([v, l]) => h('option', { value: v, selected: (localStorage.getItem('vmto.bloom') || 'subtle') === v }, l))),
       h('div', { class: 'muted' }, 'Controls: left-drag orbits the camera in the back room, right-drag pans, wheel zooms. Esc opens the pause menu in the shop.')), { width: 420 });

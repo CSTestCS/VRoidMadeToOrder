@@ -3,6 +3,7 @@ import { EffectComposer } from 'three/examples/jsm/postprocessing/EffectComposer
 import { RenderPass } from 'three/examples/jsm/postprocessing/RenderPass.js';
 import { GTAOPass } from 'three/examples/jsm/postprocessing/GTAOPass.js';
 import { UnrealBloomPass } from 'three/examples/jsm/postprocessing/UnrealBloomPass.js';
+import { ShaderPass } from 'three/examples/jsm/postprocessing/ShaderPass.js';
 import { OutputPass } from 'three/examples/jsm/postprocessing/OutputPass.js';
 import { HDRLoader } from 'three/examples/jsm/loaders/HDRLoader.js';
 import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js';
@@ -16,7 +17,8 @@ export class Engine {
     this.renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
     this.renderer.outputColorSpace = THREE.SRGBColorSpace;
     this.renderer.toneMapping = THREE.AgXToneMapping;
-    this.renderer.toneMappingExposure = 1.15;
+    // overall brightness: Settings → Brightness (0.5–1.5 × this)
+    this.renderer.toneMappingExposure = 0.85 * +(localStorage.getItem('vmto.brightness') || 1);
     this.renderer.shadowMap.enabled = true;
     this.renderer.shadowMap.type = THREE.PCFSoftShadowMap;
     this.scene = new THREE.Scene();
@@ -56,6 +58,12 @@ export class Engine {
     this.gtao.updateGtaoMaterial({ radius: 0.35, distanceExponent: 1.5, thickness: 1.0, scale: 1.0, samples: 12 });
     this.gtao.updatePdMaterial({ lumaPhi: 10, depthPhi: 2, normalPhi: 3, radius: 6, rings: 2, samples: 12 });
     this.composer.addPass(this.gtao);
+    // tame stray hot pixels (and NaNs) before bloom can spread them into a glare
+    this.composer.addPass(new ShaderPass({
+      uniforms: { tDiffuse: { value: null } },
+      vertexShader: 'varying vec2 vUv; void main() { vUv = uv; gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0); }',
+      fragmentShader: 'uniform sampler2D tDiffuse; varying vec2 vUv; void main() { vec4 c = texture2D(tDiffuse, vUv); if (any(isnan(c)) || any(isinf(c))) c = vec4(0.0, 0.0, 0.0, 1.0); gl_FragColor = vec4(min(c.rgb, vec3(4.0)), c.a); }',
+    }));
     this.bloom = new UnrealBloomPass(new THREE.Vector2(size.x, size.y), 0.1, 0.4, 2.6);
     this.composer.addPass(this.bloom);
     this.composer.addPass(new OutputPass());
@@ -74,6 +82,7 @@ export class Engine {
     this.resize();
   }
 
+  setBrightness(v) { localStorage.setItem('vmto.brightness', String(v)); this.renderer.toneMappingExposure = 0.85 * v; }
   setBloom(b) { localStorage.setItem('vmto.bloom', b); this.applyQuality(); }
 
   setQuality(q) { this.quality = q; localStorage.setItem('vmto.quality', q); this.applyQuality(); }
@@ -96,7 +105,7 @@ export class Engine {
     this.envMap = pmrem.fromEquirectangular(tex).texture;
     tex.dispose(); pmrem.dispose();
     this.scene.environment = this.envMap;
-    this.scene.environmentIntensity = 0.55;
+    this.scene.environmentIntensity = 0.38;
   }
 
   render() {

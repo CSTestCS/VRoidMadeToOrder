@@ -130,24 +130,24 @@ export class Shop {
     // warm practical bulbs
     for (let i = 0; i < 6; i++) {
       const p = this.pt('Light_' + i);
-      const l = new THREE.PointLight(0xffc98a, 9, 0, 2);
+      const l = new THREE.PointLight(0xffc98a, 5, 0, 2);
       l.position.copy(p);
       S.add(l); this.lights.push(l);
     }
     // key light (ceiling spot) for the shop with soft shadows
-    const key = new THREE.SpotLight(0xfff1dd, 60, 0, Math.PI / 3, 0.7, 2);
+    const key = new THREE.SpotLight(0xfff1dd, 32, 0, Math.PI / 3, 0.7, 2);
     key.position.set(0.2, 3.05, 0.4);
     key.target.position.set(0, 0, 0.6);
     key.castShadow = true; key.shadow.mapSize.set(2048, 2048); key.shadow.bias = -0.0002; key.shadow.normalBias = 0.02; key.shadow.radius = 4;
     S.add(key, key.target); this.lights.push(key);
     // workroom key light over the dais
-    const wk = new THREE.SpotLight(0xfff4e6, 70, 0, Math.PI / 3.2, 0.6, 2);
+    const wk = new THREE.SpotLight(0xfff4e6, 34, 0, Math.PI / 3.2, 0.6, 2);
     wk.position.set(0.6, 3.05, -5.4);
     wk.target.position.set(0, 0.8, -6.3);
     wk.castShadow = true; wk.shadow.mapSize.set(2048, 2048); wk.shadow.bias = -0.0002; wk.shadow.normalBias = 0.02; wk.shadow.radius = 4;
     S.add(wk, wk.target); this.lights.push(wk);
     // daylight through the shop window
-    const sun = new THREE.DirectionalLight(0xfff0d8, 2.4);
+    const sun = new THREE.DirectionalLight(0xfff0d8, 1.5);
     sun.position.set(-3.5, 6.5, 10);
     sun.target.position.set(-0.5, 0, 0);
     sun.castShadow = true; sun.shadow.mapSize.set(2048, 2048);

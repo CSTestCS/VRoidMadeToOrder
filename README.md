@@ -53,7 +53,7 @@ Customers sometimes ask for underwear (a bra, briefs, boxers…), cut down from 
 The main menu also lets you:
 - **Customers**: import more `.vrm` files and set each part's clothing category, so the game knows what to remove and replace. Parts can be grouped into the same item (for example a blazer and its collar) so they always share a colour. You can also turn models on or off as customers.
 - **Clothing templates**: import `.vrm` files wearing other clothes as new base templates, and import VRoid shape-key JSON.
-- **Settings**: bloom strength, and order hints, which mark on the ticket's bars how close the garment currently is to each wish.
+- **Settings**: brightness, bloom strength, and order hints, which mark on the ticket's bars how close the garment currently is to each wish.
 - **Animations**: add Mixamo FBX walk and idle clips. They are retargeted onto the VRM and mixed into the random pool alongside the bundled clips.
 
 ## Building
