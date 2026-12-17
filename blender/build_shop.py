@@ -79,6 +79,45 @@ def cyl(name, gx, gy, gz, r, h, material, axis="Y", static=True, verts=32, r2=No
     (STATIC if static else DYNAMIC).append(o)
     return o
 
+# (radius, height) pairs, walked from the inner bottom centre, up the inside, over the rim, down the outside
+POT_PROFILE = [(0.0, 0.045), (0.2, 0.045), (0.232, 0.06), (0.262, 0.355), (0.268, 0.382), (0.285, 0.392),
+               (0.298, 0.38), (0.292, 0.362), (0.279, 0.35), (0.258, 0.06), (0.24, 0.008), (0.215, 0.0), (0.0, 0.0)]
+
+def lathe(name, gx, gy, gz, profile, material, static=True, steps=48):
+    """Surface of revolution around the game Y axis from a (radius, height) profile: hollow vessels."""
+    me = bpy.data.meshes.new(name)
+    o = bpy.data.objects.new(name, me)
+    scene.collection.objects.link(o)
+    bm = bmesh.new()
+    rings = []
+    for k in range(steps):
+        a = 2 * math.pi * k / steps
+        ring = []
+        for (r, y) in profile:
+            ring.append(bm.verts.new((r * math.cos(a), r * math.sin(a), y)))
+        rings.append(ring)
+    n = len(profile)
+    for k in range(steps):
+        A, B = rings[k], rings[(k + 1) % steps]
+        for i in range(n - 1):
+            vs = [A[i], A[i + 1], B[i + 1], B[i]]
+            try:
+                bm.faces.new(vs)
+            except ValueError:
+                pass
+    bmesh.ops.remove_doubles(bm, verts=bm.verts, dist=1e-5)
+    bmesh.ops.recalc_face_normals(bm, faces=bm.faces)
+    bm.to_mesh(me)
+    bm.free()
+    o.location = gpos(gx, gz, gy)
+    bpy.ops.object.select_all(action="DESELECT")
+    o.select_set(True)
+    bpy.context.view_layer.objects.active = o
+    bpy.ops.object.shade_smooth_by_angle(angle=math.radians(40))
+    o.data.materials.append(material)
+    (STATIC if static else DYNAMIC).append(o)
+    return o
+
 def empty(name, gx, gy, gz):
     o = bpy.data.objects.new(name, None)
     o.location = gpos(gx, gz, gy)
@@ -231,8 +270,21 @@ cyl("SewWheel", 2.52, 1.08, -4.4, 0.07, 0.03, M_METAL, axis="X", verts=20)
 box("DyeBench", -3.0, 0.45, -8.4, 2.0, 0.9, 0.9, M_WAINS)
 box("DyeBenchTop", -3.0, 0.92, -8.4, 2.1, 0.05, 1.0, mat("Stone", (0.5, 0.5, 0.5, 1), 0.6))
 cyl("DyeBurner", -3.0, 0.98, -8.3, 0.25, 0.08, M_IRON, verts=24)
-pot = cyl("DyePot", -3.0, 1.2, -8.3, 0.28, 0.38, M_POT, static=False, verts=32)
-cyl("DyeLiquid", -3.0, 1.33, -8.3, 0.26, 0.02, mat("DyeLiquid", (0.3, 0.1, 0.4, 1), 0.05), static=False, verts=32)
+pot = lathe("DyePot", -3.0, 1.02, -8.3, POT_PROFILE, M_POT, static=False, steps=48)
+for side in (-1, 1):
+    bpy.ops.mesh.primitive_torus_add(major_radius=0.045, minor_radius=0.011, major_segments=20, minor_segments=8,
+                                     location=gpos(-3.0 + side * 0.3, -8.3, 1.32), rotation=(math.pi / 2, 0, 0))
+    hnd = bpy.context.active_object
+    hnd.name = f"DyePotHandle{'L' if side < 0 else 'R'}"
+    bpy.ops.object.shade_smooth()
+    hnd.data.materials.append(M_IRON)
+    DYNAMIC.append(hnd)
+# liquid surface: a unit disc the game moves / scales with the fill level
+bpy.ops.mesh.primitive_circle_add(vertices=48, radius=1.0, fill_type="NGON", location=gpos(-3.0, -8.3, 1.30))
+liq = bpy.context.active_object
+liq.name = "DyeLiquid"
+liq.data.materials.append(mat("DyeLiquid", (0.3, 0.1, 0.4, 1), 0.05))
+DYNAMIC.append(liq)
 for i in range(10):
     cyl(f"Jar{i}", -3.9 + i * 0.2, 1.78 + (i % 2) * 0.0, -8.95, 0.07, 0.2, M_JAR, verts=16)
 box("JarShelf", -3.0, 1.66, -8.95, 2.2, 0.03, 0.3, M_WOOD)

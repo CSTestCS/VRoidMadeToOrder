@@ -1,4 +1,5 @@
-import { h, toast, swatch, promptBox } from '../util/dom.js';
+import * as THREE from 'three';
+import { h, toast } from '../util/dom.js';
 import { INGREDIENTS, ingredientById, fabricById } from '../game/data.js';
 import { hex, describeColor, fromHex } from '../util/color.js';
 import { applyDyes } from '../garment/compose.js';
@@ -18,123 +19,440 @@ export function mixDye(contents) {
   }
   const strength = 0.55;
   A = A.map(a => a * strength);
-  // alum mordant brightens: pushes channels away from their mean (more saturated) and fixes the dye
   const mean = (A[0] + A[1] + A[2]) / 3;
   if (alum) A = A.map(a => Math.max(0, a + (a - mean) * Math.min(1, alum * 0.25)));
-  // iron saddens: pulls towards grey
   if (iron) { const m2 = (A[0] + A[1] + A[2]) / 3; A = A.map(a => a + (m2 - a) * Math.min(0.8, iron * 0.2)); }
   if (chalk) A = A.map(a => a * Math.pow(0.72, chalk));
   const T = A.map(a => Math.exp(-a));
   return { rgb: T, units, fast: alum > 0 };
 }
 
+const POT = new THREE.Vector3(-3.0, 1.02, -8.3);   // base of the copper pot (see blender/build_shop.py)
+const WATER = [0.62, 0.7, 0.68];
+const potRadiusAt = hgt => 0.232 + (Math.max(0.06, hgt) - 0.06) / 0.295 * 0.03;
+
+// ---------------------------------------------------------------------------------------------
+// The dye station. Jars of everything you own line the bench: click one to drop a handful into the
+// pot. Stir by dragging the paddle round the pot until the colour has steeped. Bottle a batch for
+// later with the empty bottles on the cart, or pour a saved bottle back in. Drag cut pieces (or the
+// sewn garment) from the front of the bench into the pot to dye them. Hold the pot to tip it out.
 // ---------------------------------------------------------------------------------------------
 export class DyeStep {
-  constructor(ws) { this.ws = ws; this.pot = {}; this.selDye = null; this.selPieces = new Set(); }
+  constructor(ws) { this.ws = ws; }
   get st() { return this.ws.game.state; }
   get g() { return this.ws.garment; }
+  get pot() {
+    const st = this.st;
+    if (!st.pot) st.pot = { contents: {}, stir: 0, dips: 0, name: null };
+    return st.pot;
+  }
+
+  build() {
+    const ws = this.ws, lib = ws.game.shop.lib, shop = ws.game.shop;
+    this.liquid = shop.dyeLiquid;
+    this.potMesh = shop.dyePot;
+    // side cart for bottles
+    const cart = new THREE.Mesh(new THREE.BoxGeometry(0.62, 0.92, 0.9), lib.M_WoodDark);
+    cart.position.set(-1.55, 0.46, -8.4);
+    cart.castShadow = cart.receiveShadow = true;
+    ws.props.add(cart);
+    const crate = new THREE.Group();
+    const cbox = new THREE.Mesh(new THREE.BoxGeometry(0.22, 0.08, 0.16), lib.M_WoodLight);
+    cbox.position.y = 0.04;
+    crate.add(cbox);
+    for (let i = 0; i < 6; i++) {
+      const b = makeBottle(null);
+      b.position.set(-0.07 + (i % 3) * 0.07, 0.03, -0.035 + Math.floor(i / 3) * 0.07);
+      b.scale.setScalar(0.9);
+      crate.add(b);
+    }
+    crate.position.set(-1.55, 0.92, -8.0);
+    ws.props.add(crate);
+    ws.ia.add(crate, { scope: 'workroom', enabled: () => ws.station === 'pot', label: 'Empty bottles', sub: () => this.pot.stir >= 1 && units(this.pot) ? `Click to bottle “${this.potName()}” for later` : 'Brew and stir a dye first, then bottle it here', onClick: () => this.bottle() });
+    this.bottles = new THREE.Group();
+    ws.props.add(this.bottles);
+    this.jars = new THREE.Group();
+    ws.props.add(this.jars);
+    this.cloths = new THREE.Group();
+    ws.props.add(this.cloths);
+    // paddle
+    const paddle = new THREE.Group();
+    const stick = new THREE.Mesh(new THREE.CylinderGeometry(0.012, 0.012, 0.62, 10), lib.M_WoodLight);
+    stick.position.y = 0.2;
+    const blade = new THREE.Mesh(new THREE.BoxGeometry(0.05, 0.14, 0.012), lib.M_WoodLight);
+    blade.position.y = -0.1;
+    paddle.add(stick, blade);
+    paddle.traverse(o => { if (o.isMesh) o.castShadow = true; });
+    ws.props.add(paddle);
+    this.paddle = paddle;
+    this.paddleAngle = 0.6;
+    // stirring collider over the pot mouth
+    const mouth = new THREE.Mesh(new THREE.CylinderGeometry(0.27, 0.27, 0.05, 32), new THREE.MeshBasicMaterial({ transparent: true, opacity: 0, depthWrite: false }));
+    mouth.position.set(POT.x, POT.y + 0.36, POT.z);
+    ws.props.add(mouth);
+    ws.ia.add(mouth, {
+      scope: 'workroom', glow: false, cursor: 'grab', enabled: () => ws.station === 'pot' && !this.carry,
+      label: () => units(this.pot) ? `${this.potName()}` : 'Clear water', sub: () => this.potSub(),
+      onDown: (hit, e) => { this.stirring = { last: this.angleAt(e) }; },
+      onDrag: e => this.stirDrag(e),
+      onUp: () => { this.stirring = null; },
+    });
+    // tipping the pot out (hold the copper body)
+    if (this.potMesh) ws.ia.add(this.potMesh, {
+      scope: 'workroom', enabled: () => ws.station === 'pot', label: 'Copper dye pot', sub: 'Hold to tip it out and start with clean water',
+      onDown: () => { this.tip = 0; }, onHold: dt => this.holdTip(dt), onUp: () => { this.tip = 0; this.ws.steps.machine.ring(null); },
+    });
+    // steam
+    this.steam = [];
+    const stex = steamTexture();
+    for (let i = 0; i < 8; i++) {
+      const s = new THREE.Sprite(new THREE.SpriteMaterial({ map: stex, transparent: true, depthWrite: false, opacity: 0 }));
+      s.userData.t = i / 8;
+      ws.props.add(s);
+      this.steam.push(s);
+    }
+    this.shown = this.potColor().slice();
+    this._anim = dt => this.animate(dt);
+    ws.engine.updaters.add(this._anim);
+    this.refreshJars();
+    this.refreshBottles();
+    this.applyPotLook(true);
+  }
+
+  dispose() {
+    this.ws.engine.updaters.delete(this._anim);
+    if (this.potMesh) this.ws.ia.remove(this.potMesh);
+  }
 
   async enter() {
-    const v = this.ws.game.shop.views().dye;
-    this.ws.engine.controls.enabled = false;
-    this.render();
-    await this.ws.engine.flyTo(v.pos, v.target, 0.9);
+    this.refreshJars(); this.refreshBottles(); this.refreshCloths();
+    this.renderBelt();
   }
-  async exit() {
-    this.ws.engine.controls.enabled = true;
-    this.ws.game.shop.setDyeColor([0.35, 0.15, 0.4]);
+  async exit() { this.carry = null; }
+  escape() { return false; }
+
+  // ------------------------------------------------------------------ state helpers
+  mix() { return mixDye(this.pot.contents); }
+  potName() { const p = this.pot; return p.name || (describeColor(this.mix().rgb).replace(/^./, c => c.toUpperCase()) + ' dye'); }
+  potColor() {
+    const p = this.pot;
+    if (!units(p)) return WATER;
+    const m = this.mix().rgb.map(v => Math.pow(v, 1.6));
+    const k = 0.35 + 0.65 * Math.min(1, p.stir);
+    return WATER.map((w, i) => w + (m[i] - w) * k);
+  }
+  potSub() {
+    const p = this.pot;
+    if (!units(p)) return 'Click the jars to add herbs and minerals';
+    if (p.stir < 1) return `Drag round and round over the pot to stir · ${Math.round(p.stir * 100)}% steeped`;
+    return `Steeped · ${p.dips} dip${p.dips === 1 ? '' : 's'} left · on white cloth: ${describeColor(this.mix().rgb)}`;
+  }
+  level() { return Math.min(0.32, 0.2 + units(this.pot) * 0.008); }
+
+  renderBelt() {
+    const p = this.pot, belt = this.ws.belt;
+    belt.innerHTML = ''; belt.style.display = '';
+    const c = units(p) ? hex(this.mix().rgb) : '#cfe0dc';
+    belt.append(...[
+      h('div', { class: 'belt-note' }, h('span', { class: 'swatch', style: { background: c } }), units(p) ? ` ${this.potName()}` : ' Clear water'),
+      h('div', { class: 'belt-note' }, units(p) ? (p.stir >= 1 ? `steeped · ${p.dips} dip(s)` : `stirred ${Math.round(p.stir * 100)}%`) : 'add ingredients'),
+      units(p) ? h('div', { class: 'belt-note muted' }, Object.entries(p.contents).filter(([, n]) => n).map(([id, n]) => `${ingredientById(id).name} ×${n}`).join(', ')) : null].filter(Boolean));
+    const ws = this.ws;
+    if (ws.station !== 'pot') return;
+    if (!units(p)) ws.hint(Object.keys(this.st.ingredients).length ? 'Click jars to drop ingredients into the pot.' : 'No dye ingredients — order herbs and minerals from the catalog.');
+    else if (p.stir < 1) ws.hint('Stir: drag in circles over the pot.');
+    else if (this.g && this.g.pieces.some(x => x.status === 'cut')) ws.hint(this.g.sewn ? 'Drag the garment into the pot to dye it (2 dips).' : 'Drag cut pieces from the front of the bench into the pot (1 dip each).');
+    else ws.hint('Bottle this dye in the crate on the cart, or keep it in the pot.');
   }
 
-  render() {
-    const ws = this.ws, st = this.st, g = this.g;
-    ws.left.innerHTML = ''; ws.right.innerHTML = ''; ws.right.classList.add('narrow');
-    const mix = mixDye(this.pot);
-    ws.game.shop.setDyeColor(mix.rgb);
-    const ingRow = ing => {
-      const have = st.ingredients[ing.id] || 0, inPot = this.pot[ing.id] || 0;
-      return h('div', { class: 'row card', style: { padding: '4px 8px' } },
-        h('span', { class: 'swatch', style: { background: ing.icon } }), h('span', { class: 'grow' }, ing.name, h('span', { class: 'muted' }, ` (${ing.kind})`)),
-        h('span', { class: 'muted' }, `${have - inPot} left`),
-        h('button', { class: 'small', disabled: !inPot, onclick: () => { this.pot[ing.id]--; this.render(); } }, '−'),
-        h('b', {}, inPot),
-        h('button', { class: 'small', disabled: inPot >= have, onclick: () => { this.pot[ing.id] = inPot + 1; this.render(); } }, '+'));
-    };
+  // ------------------------------------------------------------------ jars
+  refreshJars() {
+    const ws = this.ws, st = this.st;
+    for (const j of [...this.jars.children]) { ws.ia.remove(j); this.jars.remove(j); }
     const owned = INGREDIENTS.filter(i => (st.ingredients[i.id] || 0) > 0);
-    const left = h('div', { class: 'panel scroll col', style: { flex: 1 } },
-      h('h3', {}, 'Dye station'),
-      h('div', { class: 'muted' }, 'Add herbs and minerals to the pot. Alum brightens and fixes colours, iron dulls them, chalk dilutes. Brew a batch to dye with — batches are kept on your shelf.'),
-      owned.length ? h('div', { class: 'col' }, owned.map(ingRow)) : h('p', { class: 'muted' }, 'You have no dye ingredients. Buy some from the catalog.'),
-      h('div', { class: 'pot', style: { background: `radial-gradient(circle at 40% 35%, ${hex(mix.rgb.map(v => Math.min(1, v * 1.15)))}, ${hex(mix.rgb.map(v => v * 0.75))})` } }),
-      h('div', { style: { textAlign: 'center' } }, mix.units ? `Colour on white cloth: ${describeColor(mix.rgb)}` : 'Clear water'),
-      h('div', { class: 'row' },
-        h('button', { onclick: () => { this.pot = {}; this.render(); } }, 'Empty pot'),
-        h('button', { class: 'primary', disabled: !Object.values(this.pot).some(v => v), onclick: () => this.brew() }, 'Brew dye batch')),
-      h('hr'),
-      h('h4', {}, 'Dye shelf'),
-      st.dyes.length ? h('div', { class: 'col' }, st.dyes.map(d => h('label', { class: 'card row', style: { cursor: 'pointer' } },
-        h('input', { type: 'radio', name: 'dye', checked: this.selDye === d.id, onchange: () => { this.selDye = d.id; this.render(); } }),
-        h('span', { class: 'swatch', style: { background: hex(d.rgb) } }), h('span', { class: 'grow' }, d.name), h('span', { class: 'muted' }, `${d.dips} dip(s)`),
-        h('button', { class: 'small danger', title: 'Pour away', onclick: e => { e.preventDefault(); st.dyes.splice(st.dyes.indexOf(d), 1); this.render(); } }, '✕')))) : h('p', { class: 'muted' }, 'No dye batches yet.'),
-      h('hr'),
-      this.targetPanel(),
-      h('hr'),
-      h('button', { onclick: () => ws.setStep('finish') }, '← Back to workbench'));
-    ws.left.appendChild(left);
+    owned.slice(0, 16).forEach((ing, i) => {
+      const left = i < 8;
+      const k = left ? i : i - 8;
+      const x = (left ? -3.92 : -2.28) + (k % 2) * 0.2, z = -8.78 + Math.floor(k / 2) * 0.19;
+      const n = st.ingredients[ing.id];
+      const jar = makeJar(ing.icon, Math.min(1, 0.25 + n / 12), ing.kind === 'mineral');
+      jar.position.set(x, 0.945, z);
+      this.jars.add(jar);
+      ws.ia.add(jar, {
+        scope: 'workroom', enabled: () => ws.station === 'pot',
+        label: `${ing.name} ×${n}`, sub: `${ing.kind}${ing.effect ? ` · ${{ brighten: 'brightens and fixes', sadden: 'dulls and darkens', dilute: 'paler, softer' }[ing.effect]}` : ''} · click to drop a handful in`,
+        onClick: () => this.addIngredient(ing, jar),
+      });
+    });
   }
 
-  targetPanel() {
-    const g = this.g;
-    if (!g || !g.pieces.length) return h('div', { class: 'muted' }, 'Nothing to dye yet.');
-    const d = this.st.dyes.find(x => x.id === this.selDye);
-    if (g.sewn) {
-      return h('div', { class: 'col' }, h('h4', {}, 'Dip the garment'), h('div', { class: 'muted' }, 'The whole sewn garment goes in — stitches and embroidery take the dye too (depending on their fibre).'),
-        h('button', { class: 'primary', disabled: !d || d.dips < 2, onclick: () => this.dip(null) }, 'Dip whole garment (2 dips)'));
+  addIngredient(ing, jar) {
+    const st = this.st, p = this.pot;
+    if (!(st.ingredients[ing.id] > 0)) return;
+    st.ingredients[ing.id]--;
+    if (st.ingredients[ing.id] <= 0) delete st.ingredients[ing.id];
+    p.contents[ing.id] = (p.contents[ing.id] || 0) + 1;
+    p.name = null;
+    if (p.stir >= 1) { p.dips += 1; p.stir = 0.5; } else p.stir = Math.min(p.stir, 0.5);
+    this.ws.spend(1);
+    // a handful flies from the jar into the pot
+    const blob = new THREE.Mesh(new THREE.IcosahedronGeometry(0.025, 1), new THREE.MeshStandardMaterial({ color: ing.icon, roughness: 0.9 }));
+    const from = jar.getWorldPosition(new THREE.Vector3()).add(new THREE.Vector3(0, 0.2, 0));
+    const to = new THREE.Vector3(POT.x + (Math.random() - 0.5) * 0.1, POT.y + this.level(), POT.z + (Math.random() - 0.5) * 0.1);
+    blob.position.copy(from);
+    this.ws.props.add(blob);
+    let t = 0;
+    const u = dt => {
+      t += dt * 2.2;
+      const k = Math.min(1, t);
+      blob.position.lerpVectors(from, to, k);
+      blob.position.y += Math.sin(k * Math.PI) * 0.25;
+      blob.rotation.x += dt * 8;
+      if (k >= 1) { this.ws.engine.updaters.delete(u); blob.removeFromParent(); blob.geometry.dispose(); this.splash = 1; plop(); this.refreshJars(); this.renderBelt(); }
+    };
+    this.ws.engine.updaters.add(u);
+    this.renderBelt();
+  }
+
+  // ------------------------------------------------------------------ stirring
+  angleAt(e) {
+    const c = new THREE.Vector3(POT.x, POT.y + this.level(), POT.z).project(this.ws.engine.camera);
+    const r = this.ws.engine.canvas.getBoundingClientRect();
+    const cx = r.left + (c.x * 0.5 + 0.5) * r.width, cy = r.top + (-c.y * 0.5 + 0.5) * r.height;
+    return Math.atan2(e.clientY - cy, e.clientX - cx);
+  }
+
+  stirDrag(e) {
+    if (!this.stirring) return;
+    const a = this.angleAt(e);
+    let d = a - this.stirring.last;
+    d = Math.atan2(Math.sin(d), Math.cos(d));
+    this.stirring.last = a;
+    this.paddleAngle += d;
+    this.swirl = Math.min(3, (this.swirl || 0) + Math.abs(d) * 2);
+    const p = this.pot;
+    if (!units(p) || p.stir >= 1) return;
+    p.stir = Math.min(1, p.stir + Math.abs(d) / (Math.PI * 2 * 3));
+    if (p.stir >= 1) {
+      if (!p.dips) p.dips = 2 + Math.min(4, Math.ceil(this.mix().units / 2));
+      this.ws.spend(10);
+      toast(`Steeped: ${this.potName()} (${p.dips} dips).`, 'good');
     }
-    const cut = g.pieces.filter(p => p.status === 'cut');
-    return h('div', { class: 'col' }, h('h4', {}, 'Dip pattern pieces'),
-      h('div', { class: 'pieces-list' }, cut.map(p => h('label', { class: 'card', style: { padding: '2px 6px' } },
-        h('input', { type: 'checkbox', checked: this.selPieces.has(p.id), onchange: e => { e.target.checked ? this.selPieces.add(p.id) : this.selPieces.delete(p.id); this.render(); } }),
-        ` ${p.name} `, h('span', { class: 'swatch', style: { background: swatchCSS(p) } })))),
-      h('div', { class: 'row' }, h('button', { class: 'small', onclick: () => { cut.forEach(p => this.selPieces.add(p.id)); this.render(); } }, 'Select all'),
-        h('button', { class: 'primary', disabled: !d || !this.selPieces.size || d.dips < 1, onclick: () => this.dip([...this.selPieces]) }, `Dip ${this.selPieces.size} piece(s)`)));
+    this.renderBelt();
   }
 
-  async brew() {
-    const mix = mixDye(this.pot);
-    const name = await promptBox('Brew dye', 'Name this dye:', describeColor(mix.rgb).replace(/^./, c => c.toUpperCase()) + ' dye');
-    if (name === null) return;
-    for (const [id, n] of Object.entries(this.pot)) { this.st.ingredients[id] -= n; if (this.st.ingredients[id] <= 0) delete this.st.ingredients[id]; }
-    const units = Object.values(this.pot).reduce((a, b) => a + b, 0);
-    const dye = { id: uid(), name, rgb: mix.rgb, dips: 2 + Math.min(4, Math.ceil(units / 2)), recipe: { ...this.pot } };
+  holdTip(dt) {
+    if (!units(this.pot)) return;
+    this.tip = (this.tip || 0) + dt / 1.2;
+    this.ws.steps.machine.ring(this.tip, 'Tipping out…');
+    if (this.tip >= 1) {
+      this.tip = 0; this.ws.steps.machine.ring(null);
+      this.st.pot = { contents: {}, stir: 0, dips: 0, name: null };
+      toast('Tipped out. Fresh water in the pot.');
+      this.renderBelt();
+    }
+  }
+
+  // ------------------------------------------------------------------ bottles
+  bottle() {
+    const p = this.pot;
+    if (!units(p)) { toast('The pot only has water in it.'); return; }
+    if (p.stir < 1) { toast('Stir it until it has steeped first.'); return; }
+    const dye = { id: uid(), name: this.potName(), rgb: this.mix().rgb, dips: p.dips, recipe: { ...p.contents } };
     this.st.dyes.push(dye);
-    this.selDye = dye.id;
-    this.pot = {};
-    this.ws.spend(10);
-    toast(`Brewed "${name}" (${dye.dips} dips)`, 'good');
-    this.render();
+    this.st.pot = { contents: {}, stir: 0, dips: 0, name: null };
+    this.ws.spend(5);
+    toast(`Bottled “${dye.name}” (${dye.dips} dips).`, 'good');
+    this.refreshBottles(); this.renderBelt();
   }
 
-  dip(pieceIds) {
-    const g = this.g, d = this.st.dyes.find(x => x.id === this.selDye);
-    if (!d) return;
-    const entry = { rgb: d.rgb.slice(), name: d.name };
-    if (!pieceIds) {
-      d.dips -= 2;
-      for (const p of g.pieces) p.dyes.push(entry);
+  refreshBottles() {
+    const ws = this.ws;
+    for (const b of [...this.bottles.children]) { ws.ia.remove(b); this.bottles.remove(b); }
+    this.st.dyes.slice(0, 14).forEach((d, i) => {
+      const b = makeBottle(hex(d.rgb.map(v => Math.pow(v, 1.4))));
+      b.position.set(-1.75 + (i % 5) * 0.1, 0.92, -8.75 + Math.floor(i / 5) * 0.13);
+      this.bottles.add(b);
+      ws.ia.add(b, {
+        scope: 'workroom', enabled: () => ws.station === 'pot',
+        label: d.name, sub: `${d.dips} dip(s) · click to pour it into the pot`,
+        onClick: () => {
+          if (units(this.pot)) { toast('Tip out or bottle what’s in the pot first (hold the pot to tip it).'); return; }
+          this.st.pot = { contents: { ...d.recipe }, stir: 1, dips: d.dips, name: d.name };
+          this.st.dyes.splice(this.st.dyes.indexOf(d), 1);
+          this.splash = 1; plop();
+          this.refreshBottles(); this.renderBelt();
+        },
+      });
+    });
+  }
+
+  // ------------------------------------------------------------------ cloth to dip
+  refreshCloths() {
+    const ws = this.ws, g = this.g;
+    for (const c of [...this.cloths.children]) { ws.ia.remove(c); this.cloths.remove(c); }
+    if (!g) return;
+    const items = g.sewn ? [{ all: true, label: g.designName || 'Garment', color: clothColor(g.pieces[0]), size: 0.2 }]
+      : g.pieces.filter(p => p.status === 'cut').map(p => ({ piece: p, label: `Piece ${p.name}`, color: clothColor(p), size: 0.07 + Math.min(0.07, Math.sqrt(p.areaM2) * 0.12) }));
+    const n = items.length;
+    items.forEach((it, i) => {
+      const m = new THREE.Mesh(new THREE.BoxGeometry(it.size, 0.012 + (it.all ? 0.03 : 0), it.size * 0.8), new THREE.MeshPhysicalMaterial({ color: it.color, roughness: 0.85, sheen: 0.6, sheenColor: new THREE.Color(0xffffff), emissive: 0x000000 }));
+      const x = n === 1 ? -3.6 : -3.95 + (i / Math.max(1, n - 1)) * Math.min(1.75, n * 0.16);
+      m.position.set(x, 0.95 + (it.all ? 0.02 : 0.006), -8.02);
+      m.rotation.y = (Math.random() - 0.5) * 0.4;
+      m.castShadow = true;
+      m.userData.home = m.position.clone();
+      this.cloths.add(m);
+      ws.ia.add(m, {
+        scope: 'workroom', enabled: () => ws.station === 'pot' && !this.dipping, cursor: 'grab',
+        label: it.label, sub: () => `Drag into the pot to dye it (${it.all ? 2 : 1} dip${it.all ? 's' : ''})`,
+        onDown: () => { this.carry = m; },
+        onDrag: e => this.dragCloth(m, e),
+        onUp: () => this.dropCloth(m, it),
+      });
+    });
+  }
+
+  dragCloth(m, e) {
+    const ray = this.ws.ray(e);
+    // over the mouth the cloth hangs just above the dye; elsewhere it is held up high
+    const mouthY = POT.y + 0.36;
+    const q = ray.ray.intersectPlane(new THREE.Plane(new THREE.Vector3(0, 1, 0), -mouthY), new THREE.Vector3());
+    if (q && Math.hypot(q.x - POT.x, q.z - POT.z) < 0.26) { m.position.set(q.x, mouthY + 0.05, q.z); return; }
+    const p = ray.ray.intersectPlane(new THREE.Plane(new THREE.Vector3(0, 1, 0), -(POT.y + 0.5)), new THREE.Vector3());
+    if (p) m.position.copy(p);
+  }
+
+  dropCloth(m, it) {
+    this.carry = null;
+    const d = Math.hypot(m.position.x - POT.x, m.position.z - POT.z);
+    if (d > 0.3) { m.position.copy(m.userData.home); return; }
+    const p = this.pot, cost = it.all ? 2 : 1;
+    if (!units(p)) { toast('There is only water in the pot.'); m.position.copy(m.userData.home); return; }
+    if (p.stir < 1) { toast('Stir the dye until it has steeped first.'); m.position.copy(m.userData.home); return; }
+    if (p.dips < cost) { toast(`Not enough dye left (${p.dips} dip${p.dips === 1 ? '' : 's'}).`, 'bad'); m.position.copy(m.userData.home); return; }
+    // dunk: sink, soak, lift out recoloured
+    this.dipping = true;
+    const from = m.position.clone(), low = new THREE.Vector3(POT.x, POT.y + this.level() - 0.04, POT.z);
+    let t = 0;
+    const u = dt => {
+      t += dt;
+      if (t < 0.4) m.position.lerpVectors(from, low, t / 0.4);
+      else if (t < 1.3) { m.position.copy(low); if (!m.userData.dyed) { m.userData.dyed = true; this.splash = 1; plop(); } }
+      else if (t < 1.8) m.position.lerpVectors(low, m.userData.home, (t - 1.3) / 0.5);
+      else { this.ws.engine.updaters.delete(u); m.position.copy(m.userData.home); this.dipping = false; m.userData.dyed = false; this.dip(it); }
+    };
+    this.ws.engine.updaters.add(u);
+  }
+
+  dip(it) {
+    const g = this.g, p = this.pot;
+    const entry = { rgb: this.mix().rgb.slice(), name: this.potName() };
+    if (it.all) {
+      p.dips -= 2;
+      for (const pc of g.pieces) pc.dyes.push(entry);
       g.stitchDyes.push(entry);
       for (const dec of g.decals) (dec.dyes = dec.dyes || []).push(entry);
     } else {
-      d.dips -= 1;
-      for (const p of g.pieces) if (pieceIds.includes(p.id)) p.dyes.push(entry);
+      p.dips -= 1;
+      it.piece.dyes.push(entry);
     }
-    if (d.dips <= 0) { this.st.dyes.splice(this.st.dyes.indexOf(d), 1); this.selDye = null; }
+    if (p.dips <= 0) { this.st.pot = { contents: {}, stir: 0, dips: 0, name: null }; toast('The dye is spent.'); }
     this.ws.spend(15);
-    this.ws.busy('Dyeing…', () => { g.refreshMaterial(); toast('Dyed!', 'good'); this.render(); });
+    this.ws.busy('Wringing out…', () => { g.refreshMaterial(); this.refreshCloths(); this.renderBelt(); });
+  }
+
+  // ------------------------------------------------------------------ look of the pot
+  applyPotLook(instant) {
+    if (instant) this.shown = this.potColor().slice();
+    this.ws.game.shop.setDyeColor(this.shown);
+    const lv = this.level();
+    if (this.liquid) {
+      this.liquid.position.y = POT.y + lv;
+      const r = potRadiusAt(lv) - 0.004;
+      this.liquid.scale.set(r, 1, r);
+    }
+  }
+
+  animate(dt) {
+    const target = this.potColor();
+    for (let i = 0; i < 3; i++) this.shown[i] += (target[i] - this.shown[i]) * Math.min(1, dt * 2);
+    this.applyPotLook();
+    // the paddle leans against the rim and orbits as you stir
+    const lv = this.level(), r = potRadiusAt(lv) * 0.6;
+    const a = this.paddleAngle;
+    this.paddle.position.set(POT.x + Math.cos(a) * r, POT.y + lv + 0.02, POT.z + Math.sin(a) * r);
+    this.paddle.rotation.set(Math.sin(a) * 0.35, 0, -Math.cos(a) * 0.35);
+    this.swirl = Math.max(0, (this.swirl || 0) - dt * 1.5);
+    if (this.liquid) {
+      this.liquid.rotation.y += dt * this.swirl;
+      this.liquid.position.y += Math.sin(performance.now() / 300) * 0.0015 * (1 + this.swirl) + (this.splash || 0) * 0.004;
+    }
+    this.splash = Math.max(0, (this.splash || 0) - dt * 2);
+    for (const s of this.steam) {
+      s.userData.t = (s.userData.t + dt * 0.22) % 1;
+      const t = s.userData.t;
+      s.position.set(POT.x + Math.sin(t * 9 + s.id) * 0.08, POT.y + lv + 0.05 + t * 0.7, POT.z + Math.cos(t * 7 + s.id) * 0.08);
+      s.scale.setScalar(0.12 + t * 0.3);
+      s.material.opacity = Math.sin(t * Math.PI) * 0.22;
+    }
   }
 }
 
-function swatchCSS(p) {
-  if (!p.place) return '#ccc';
+const units = p => Object.values(p.contents || {}).reduce((a, b) => a + b, 0);
+
+function clothColor(p) {
+  if (!p || !p.place) return '#dddddd';
   const f = fabricById(p.place.type);
   return hex(applyDyes(fromHex(p.place.color), p.dyes, f.dye));
+}
+
+function makeJar(color, fill, powder) {
+  const g = new THREE.Group();
+  const glass = new THREE.Mesh(new THREE.CylinderGeometry(0.055, 0.055, 0.16, 20, 1, true), new THREE.MeshPhysicalMaterial({ color: 0xdaf0e4, roughness: 0.05, transparent: true, opacity: 0.3, side: THREE.DoubleSide, emissive: 0x000000 }));
+  glass.position.y = 0.08;
+  const fillH = 0.15 * fill;
+  const stuff = new THREE.Mesh(new THREE.CylinderGeometry(0.05, 0.05, fillH, 16), new THREE.MeshStandardMaterial({ color, roughness: powder ? 0.95 : 0.8, emissive: 0x000000 }));
+  stuff.position.y = fillH / 2 + 0.004;
+  const lid = new THREE.Mesh(new THREE.CylinderGeometry(0.058, 0.058, 0.02, 20), new THREE.MeshStandardMaterial({ color: 0x6a4a2a, roughness: 0.7, emissive: 0x000000 }));
+  lid.position.y = 0.17;
+  g.add(glass, stuff, lid);
+  g.traverse(o => { if (o.isMesh) o.castShadow = true; });
+  return g;
+}
+
+function makeBottle(color) {
+  const g = new THREE.Group();
+  const pts = [[0, 0], [0.028, 0], [0.03, 0.01], [0.03, 0.08], [0.012, 0.11], [0.011, 0.135], [0, 0.135]].map(([x, y]) => new THREE.Vector2(x, y));
+  const glass = new THREE.Mesh(new THREE.LatheGeometry(pts, 18), new THREE.MeshPhysicalMaterial({ color: 0xe8f4f0, roughness: 0.05, transparent: true, opacity: color ? 0.35 : 0.25, emissive: 0x000000 }));
+  g.add(glass);
+  if (color) {
+    const liq = new THREE.Mesh(new THREE.CylinderGeometry(0.026, 0.026, 0.07, 16), new THREE.MeshPhysicalMaterial({ color, roughness: 0.1, clearcoat: 1, emissive: 0x000000 }));
+    liq.position.y = 0.042;
+    const cork = new THREE.Mesh(new THREE.CylinderGeometry(0.012, 0.01, 0.022, 10), new THREE.MeshStandardMaterial({ color: 0xb08850, roughness: 0.9 }));
+    cork.position.y = 0.14;
+    g.add(liq, cork);
+  }
+  g.traverse(o => { if (o.isMesh) o.castShadow = true; });
+  return g;
+}
+
+function steamTexture() {
+  const c = document.createElement('canvas'); c.width = c.height = 64;
+  const ctx = c.getContext('2d');
+  const grd = ctx.createRadialGradient(32, 32, 2, 32, 32, 30);
+  grd.addColorStop(0, 'rgba(255,255,255,0.9)'); grd.addColorStop(1, 'rgba(255,255,255,0)');
+  ctx.fillStyle = grd; ctx.fillRect(0, 0, 64, 64);
+  return new THREE.CanvasTexture(c);
+}
+
+let actx = null;
+function plop() {
+  try {
+    actx = actx || new AudioContext();
+    const t = actx.currentTime, o = actx.createOscillator(), g = actx.createGain();
+    o.frequency.setValueAtTime(420, t); o.frequency.exponentialRampToValueAtTime(140, t + 0.12);
+    g.gain.setValueAtTime(0.18, t); g.gain.exponentialRampToValueAtTime(0.001, t + 0.18);
+    o.connect(g).connect(actx.destination); o.start(t); o.stop(t + 0.2);
+  } catch (e) { /* no audio */ }
 }

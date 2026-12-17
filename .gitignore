@@ -6,3 +6,4 @@ release/
 # user-supplied VRM models (restrictive licences) - copy them in locally, see README
 public/assets/vrm/*.vrm
 public/assets/shapekeys/*.json
+public/assets/underwear/*.png

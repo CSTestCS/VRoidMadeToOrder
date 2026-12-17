@@ -103,7 +103,9 @@ export const STARTING_STATE = {
   buttons: [{ type: 'wood', color: '#8a5a32', count: 6 }],
 };
 
-export const FIRST_NAMES = ['Aiko', 'Hana', 'Mika', 'Yui', 'Rin', 'Sora', 'Emi', 'Kaito', 'Ren', 'Haru', 'Noa', 'Lena', 'Clara', 'Iris', 'Mila', 'Theo', 'Felix', 'Ivy', 'June', 'Rosa', 'Nina', 'Ada', 'Lucia', 'Mei', 'Kira', 'Saki', 'Yuna', 'Riku', 'Akira', 'Eli', 'Wren', 'Ola', 'Pia', 'Dara', 'Sage', 'Tomo'];
+export const FEMALE_NAMES = ['Aiko', 'Hana', 'Mika', 'Yui', 'Rin', 'Emi', 'Noa', 'Lena', 'Clara', 'Iris', 'Mila', 'Ivy', 'June', 'Rosa', 'Nina', 'Ada', 'Lucia', 'Mei', 'Kira', 'Saki', 'Yuna', 'Wren', 'Ola', 'Pia', 'Dara', 'Sophie', 'Elena', 'Maya', 'Chloe', 'Anya', 'Freya', 'Nadia', 'Amara', 'Keiko', 'Sakura', 'Greta'];
+export const MALE_NAMES = ['Kaito', 'Ren', 'Haru', 'Theo', 'Felix', 'Riku', 'Akira', 'Eli', 'Tomo', 'Hiroshi', 'Kenji', 'Daichi', 'Marco', 'Lukas', 'Oscar', 'Jonas', 'Mateo', 'Hugo', 'Aaron', 'Victor', 'Ivan', 'Samuel', 'Kofi', 'Tariq', 'Sven', 'Diego', 'Yusuf', 'Ethan', 'Leon', 'Arthur'];
+export const FIRST_NAMES = [...FEMALE_NAMES, ...MALE_NAMES];
 export const LAST_NAMES = ['Sato', 'Tanaka', 'Mori', 'Kobayashi', 'Hart', 'Lindqvist', 'Moreau', 'Rossi', 'Novak', 'Okafor', 'Silva', 'Weber', 'Park', 'Nguyen', 'Ito', 'Fujita', 'Blake', 'Marsh', 'Vance', 'Quinn'];
 
 export const OCCASIONS = [

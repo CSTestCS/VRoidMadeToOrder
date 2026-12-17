@@ -59,7 +59,7 @@ export class Shop {
       M_Paper: new THREE.MeshPhysicalMaterial({ color: 0x7a2630, roughness: 0.6, sheen: 0.4 }),
       M_CutMat: new THREE.MeshPhysicalMaterial({ color: 0x2f5a46, roughness: 0.75 }),
       M_Stone: new THREE.MeshPhysicalMaterial({ color: 0x8a8580, roughness: 0.6 }),
-      M_DyeLiquid: new THREE.MeshPhysicalMaterial({ color: 0x5a2a6a, roughness: 0.05, clearcoat: 1, transmission: 0 }),
+      M_DyeLiquid: new THREE.MeshPhysicalMaterial({ color: 0x5a2a6a, roughness: 0.12, clearcoat: 0.25, clearcoatRoughness: 0.05, envMapIntensity: 0.5, side: THREE.DoubleSide }),
       M_Mirror: null,
     };
     // fabric rolls on the shelves: real fabric scans in random colours
@@ -107,6 +107,8 @@ export class Shop {
     this.curtains = [];
     gltf.scene.traverse(o => { if (/^Curtain\d/.test(o.name)) { o.userData.x0 = o.position.x; this.curtains.push(o); } });
     this.dyeLiquid = gltf.scene.getObjectByName('DyeLiquid');
+    // the liquid is a unit disc inside the hollow pot: the dye station moves / scales it with the fill level
+    if (this.dyeLiquid) { this.dyeLiquid.position.y = 1.24; this.dyeLiquid.scale.set(0.252, 1, 0.252); this.dyeLiquid.receiveShadow = true; }
     this.dyePot = gltf.scene.getObjectByName('DyePot');
     this.interactive = [this.sign, this.catalog, ...this.curtains].filter(Boolean);
     this.catalog.userData.action = 'catalog';
@@ -251,7 +253,7 @@ export class Shop {
     return {
       shop: { pos: this.pt('Cam_Shop'), target: this.pt('Cam_ShopTarget') },
       workroom: { pos: new THREE.Vector3(0.0, 1.45, -3.6), target: new THREE.Vector3(0, 1.0, -6.3) },
-      dye: { pos: new THREE.Vector3(-2.2, 2.55, -7.2), target: new THREE.Vector3(-3.0, 1.0, -8.3) },
+      dye: { pos: new THREE.Vector3(-2.6, 2.3, -6.85), target: new THREE.Vector3(-2.75, 0.95, -8.35) },
     };
   }
 }

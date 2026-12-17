@@ -6,22 +6,38 @@ Built with Electron, three.js and @pixiv/three-vrm. The shop was modelled in Ble
 
 ## Playing
 
-1. **Shop**: flip the sign in the window to OPEN. Customers walk in and ask for a garment, each request with its own style targets (modest ↔ revealing, simple ↔ decorated, monotone ↔ colourful, budget ↔ luxury), colour, feel and urgency. Accepting the commission gets you a down payment.
-2. **Design** (back room): the customer strips to model only the item being made. Pick a base template; it shows as a hologram on them.
-   - Cut the mask on the hologram or on the UV layout with the brush, lasso, or presets: necklines, crop line, sleeve and leg length, slits.
-   - Reshape it with shape-key sliders. Typed values can go beyond the slider range.
-   - Finished designs are saved to your template list.
-3. **Cut**: each disconnected visible UV island becomes a pattern piece.
-   - Lay pieces out on your fabric rolls (limited width and length). R or right-click rotates a piece.
-   - Draw a line through a piece to split it into two.
-   - Pieces can come from several fabrics. Cut off and discard used or useless fabric.
-4. **Sew** with one of your threads. Stitching and seam lines are added on every shared UV edge and on every split.
-   - **Rip seams** gives you the pieces back.
-   - Decorate with embroidery (uses thread), trims (ribbon or fabric strips), pockets and buttons.
-5. **Dye station**: mix herbs and minerals in the pot and save the dye. Dip pieces, or the whole sewn garment.
-6. **Deliver**: the customer puts their own clothes back on, and the new item replaces the right categories (a dress replaces both top and bottom).
-   - The albedo, normal, roughness, sheen and mask textures are exported as PNGs to `Documents/VRoidMadeToOrder/Exports`.
-   - The customer rates the result against the request and pays a follow-up payment based on the rating.
+Almost everything is done by handling things in the 3D world. Hovering an object shows what it is and what it does.
+
+1. **Shop**
+   - Click the sign in the window to flip it to OPEN.
+   - The catalog and the ledger are books on the counter. Click one to leaf through it. Whatever you order arrives in the back room.
+   - A customer slides an order ticket across the counter with their request: style targets (modest ↔ revealing, simple ↔ decorated, monotone ↔ colourful, budget ↔ luxury), colour, feel and urgency. Stamp it ACCEPTED (you get a down payment) or DECLINED.
+2. **Back room**: four stations. Walk between them with the dock at the bottom or the keys 1–4. The order ticket stays pinned in the corner, and Esc puts down the tool you're holding.
+   - **Fitting dais**: the customer strips to their underwear and models only the item being made.
+     - Take a pattern from the pinboard. It appears as a hologram on them.
+     - Drag the glowing handles to reshape it with its shape keys.
+     - Pick tools from the belt: chalk paints cuts (mirrored left/right), the patch puts fabric back, scissors cut along a loop you draw, the hem line cuts below or above the height you point at, and snip shortens a sleeve or trouser leg where you click.
+     - Drag necklines from the stencil tray onto the body. The height you drop at sets the depth, and the wheel sets the width.
+     - The tape measure drawer has exact shape-key numbers, including extreme typed values, plus the UV pattern paper.
+     - After sewing, the same spot is used for decorations: embroidery hoop, edge stitching, trims, pockets and buttons.
+   - **Cutting table**: the first time you come here, the design is traced into pattern pieces and pinned to your board as a new pattern.
+     - Click a bolt on the shelf to unroll it on the table.
+     - Drag the paper pieces from the end of the table onto the cloth. Right-click turns a piece, and the wheel slides the roll.
+     - Pick up the shears: click a piece to cut it out, drag across a piece to split it, or drag across the whole roll to cut off used cloth. The pattern weights lay everything out automatically.
+   - **Sewing machine**: click a spool on the rack to put it on the machine, then press and hold the machine to sew. Hold the seam ripper to unpick everything.
+   - **Dye pot**: a hollow copper pot on a burner.
+     - Click jars to drop herbs and minerals in, then stir by dragging circles over the pot until the dye has steeped.
+     - Bottle it in the crate on the cart, or pour a saved bottle back in. Hold the pot to tip it out.
+     - Drag cut pieces, or the sewn garment, from the bench into the pot to dye them.
+   - **Service bell**: ring it when the garment is done.
+3. **Delivery**: the customer re-dresses, and the new item replaces the right categories.
+   - Textures and the mask are exported as PNGs to `Documents/VRoidMadeToOrder/Exports`.
+   - The customer rates the result against the request and pays the follow-up payment.
+
+**Customers** are randomised: skin, hair and eye colours, outfit colours, height, walk and idle. They wear underwear from a set of painted overlays, recoloured to suit each customer.
+- Male customers get male names and only brief and trunk cuts.
+- Female customers get female names and wear a bra 80% of the time.
+- Body type is detected from the model, or set per model in the main menu under Customers.
 
 The main menu also lets you:
 - **Customers**: import more `.vrm` files and set each part's clothing category, so the game knows what to remove and replace. You can also turn models on or off as customers.
@@ -41,6 +57,7 @@ The built-in customer and template models aren't in the repository because their
 
 - `MikaOffice1.vrm`, `ManagerYensenSuit.vrm`: built-in customers
 - `ModelClothes.vrm`: the source of the built-in clothing templates
+- the underwear overlay PNGs (2048² VRoid body-UV images) in `public/assets/underwear/`
 
 To rebuild the shop model and AO bake (Blender 4.5):
 

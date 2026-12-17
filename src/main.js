@@ -7,11 +7,13 @@ import { captureRest, extractTemplate, applyShapeKeyFile, isTemplateCategory } f
 import { loadFabricAssets } from './garment/fabricTex.js';
 import { UVBaker } from './garment/bake.js';
 import { Shop } from './game/shop.js';
+import { detectGender } from './game/underwear.js';
 import { Customer } from './game/customer.js';
 import { generateRequest } from './game/requests.js';
 import { newGame, saveGame, loadGame, hasSave, clockText } from './game/state.js';
 import { Workshop, requestMeters } from './workshop/workshop.js';
-import { openCatalog, openInventory } from './ui/shopUI.js';
+import { openCatalog, openLedger } from './ui/shopUI.js';
+import { Interactor } from './engine/interact.js';
 import { Animator, makePoseClip, makeIdleClip, IDLE_STYLES } from './engine/anim.js';
 import { pick, rand } from './util/rand.js';
 
@@ -33,8 +35,10 @@ class Game {
     this.mode = 'loading';
     this.customer = null;
     this.raycaster = new THREE.Raycaster();
+    this.interactor = new Interactor(this.engine);
     this.shading = localStorage.getItem('vmto.shading') || 'pbr';
     window.game = this;
+    window.THREE = THREE; // handy from the devtools console
   }
 
   // ================================================================== loading
@@ -165,22 +169,23 @@ class Game {
 
   // ================================================================== input
   setupInput() {
-    const cv = this.engine.canvas;
-    const ndc = e => { const r = cv.getBoundingClientRect(); return new THREE.Vector2(((e.clientX - r.left) / r.width) * 2 - 1, -((e.clientY - r.top) / r.height) * 2 + 1); };
-    const hit = e => {
-      this.raycaster.setFromCamera(ndc(e), this.engine.camera);
-      const hs = this.raycaster.intersectObjects(this.shop.interactive, true);
-      for (const x of hs) { let o = x.object; while (o && !o.userData.action) o = o.parent; if (o) return o.userData.action; }
-      return null;
-    };
-    cv.addEventListener('pointermove', e => { if (this.mode === 'shop') cv.style.cursor = hit(e) ? 'pointer' : ''; });
-    cv.addEventListener('click', e => {
-      if (this.mode !== 'shop') return;
-      const a = hit(e);
-      if (a === 'sign') this.toggleSign();
-      else if (a === 'catalog') openCatalog(this);
-      else if (a === 'workroom') toast(this.customer ? 'Accept the request first, then take them to the back room.' : 'The fitting room — customers go there once you accept a commission.');
-    });
+    const ia = this.interactor, shop = this.shop;
+    ia.setScope('menu');
+    const inShop = () => this.mode === 'shop';
+    ia.add(shop.sign, { scope: 'shop', enabled: inShop, label: () => this.state.open ? 'Sign: OPEN' : 'Sign: CLOSED', sub: () => this.state.open ? 'Click to flip it to CLOSED' : this.state.minutes >= CLOSE_AT ? 'It’s past closing time' : 'Click to flip it to OPEN and let customers in', onClick: () => this.toggleSign() });
+    ia.add(shop.catalog, { scope: 'shop', enabled: inShop, label: 'Supplier catalog', sub: 'Fabric, thread, dyes, trims and buttons — delivered to the back room', onClick: () => openCatalog(this) });
+    for (const c of shop.curtains) ia.add(c, { scope: 'shop', enabled: inShop, label: 'Workroom', sub: () => this.customer ? 'Take the order ticket first' : 'Customers come back here for fittings', onClick: () => toast(this.customer ? 'Stamp the order ticket first, then take them to the back room.' : 'The fitting room — customers go there once you accept a commission.') });
+    // ledger book on the counter
+    const book = new THREE.Group();
+    const cover = new THREE.Mesh(new THREE.BoxGeometry(0.26, 0.035, 0.34), new THREE.MeshPhysicalMaterial({ color: 0x2f4a3a, roughness: 0.6, clearcoat: 0.3 }));
+    const pages = new THREE.Mesh(new THREE.BoxGeometry(0.245, 0.028, 0.325), new THREE.MeshStandardMaterial({ color: 0xf4ecd8, roughness: 0.9 }));
+    pages.position.x = 0.006;
+    book.add(cover, pages);
+    book.traverse(o => { if (o.isMesh) { o.castShadow = true; o.receiveShadow = true; } });
+    book.position.set(-0.55, 1.013, -0.88); book.rotation.y = 0.25;
+    this.engine.scene.add(book);
+    ia.add(book, { scope: 'shop', enabled: inShop, label: 'Ledger', sub: 'Accounts, customers and stock', onClick: () => openLedger(this) });
+    // a bell on the counter calls up the menu-free way to pause
     window.addEventListener('keydown', e => {
       if (e.key === 'Escape' && this.mode === 'shop' && !document.querySelector('.modal-wrap')) this.pauseMenu();
     });
@@ -189,6 +194,7 @@ class Game {
   // ================================================================== main menu
   async mainMenu() {
     this.mode = 'menu';
+    this.interactor.setScope('menu');
     clearUI();
     this.engine.controls.enabled = false;
     const v = this.shop.views().shop;
@@ -256,6 +262,7 @@ class Game {
     await fade(true);
     if (this._drift) this.engine.updaters.delete(this._drift);
     const avatar = await createAvatar((await this.buffer(entry)).slice(0), entry.config);
+    captureRest(avatar);
     applyShading(avatar, this.shading);
     const vrm = avatar.vrm;
     const anim = new Animator(vrm); anim.add('i', makeIdleClip(vrm, IDLE_STYLES[0])); anim.play('i', 0);
@@ -290,6 +297,10 @@ class Game {
     };
     mount(h('div', { class: 'panel col', style: { position: 'fixed', right: '10px', top: '10px', bottom: '10px', width: '440px' } },
       h('h2', {}, entry.name),
+      h('div', { class: 'row' }, h('b', {}, 'Body type'),
+        h('select', { onchange: e => { entry.config.gender = e.target.value; } },
+          [['auto', 'Auto-detect'], ['female', 'Female (names, bras 80%)'], ['male', 'Male (names, no bras)']].map(([v, l]) => h('option', { value: v, selected: (entry.config.gender || 'auto') === v }, l))),
+        h('span', { class: 'muted' }, `detected: ${(() => { const b = avatar.parts.find(p => p.cat === 'body'); return b ? detectGender(avatar, b.mesh) : '?'; })()}`)),
       h('div', { class: 'muted' }, 'Hover a part to show it alone. Set each part’s category: clothing parts are removed for fittings, and a finished garment replaces matching categories (dresses replace tops and bottoms).'),
       h('div', { class: 'scroll grow' }, h('table', { class: 'inv' }, rows)),
       h('div', { class: 'row' },
@@ -360,6 +371,7 @@ class Game {
 
   enterShop() {
     this.mode = 'shop';
+    this.interactor.setScope('shop');
     this.engine.controls.enabled = false;
     const v = this.shop.views().shop;
     this.engine.setView(v.pos, v.target);
@@ -376,13 +388,7 @@ class Game {
       day: h('span', { class: 'stat' }), time: h('span', { class: 'stat' }), money: h('span', { class: 'stat money' }), sign: h('span', { class: 'stat' }),
     };
     mount(h('div', { class: 'panel hud-top' }, this.hud.day, this.hud.time, this.hud.money, this.hud.sign));
-    this.signBtn = h('button', { class: 'primary', onclick: () => this.toggleSign() });
-    mount(h('div', { class: 'hud-right' },
-      this.signBtn,
-      h('button', { onclick: () => openCatalog(this) }, '📖 Catalog'),
-      h('button', { onclick: () => openInventory(this) }, '🧺 Inventory'),
-      h('button', { onclick: () => this.showLog() }, '📒 Ledger'),
-      h('button', { onclick: () => this.pauseMenu() }, '☰ Menu')));
+    mount(h('button', { class: 'menu-knob', title: 'Menu (Esc)', onclick: () => this.pauseMenu() }, '☰'));
     this.hint = mount(h('div', { class: 'panel hint' }, ''));
     this.refreshHUD();
   }
@@ -395,9 +401,7 @@ class Game {
     this.hud.money.textContent = fmtMoney(st.money);
     this.hud.sign.textContent = st.open ? '● Open' : '○ Closed';
     this.hud.sign.style.color = st.open ? 'var(--good)' : 'var(--bad)';
-    this.signBtn.textContent = st.open ? 'Flip sign to CLOSED' : 'Flip sign to OPEN';
-    this.signBtn.disabled = st.minutes >= CLOSE_AT && !st.open;
-    this.hint.textContent = this.customer ? `${this.customer.name} is at the counter.` : st.open ? 'Waiting for customers…' : st.minutes >= CLOSE_AT ? 'Closing time.' : 'Click the sign in the window (or the button) to open the shop.';
+    this.hint.textContent = this.customer ? (this.reqCard ? `${this.customer.name} slides an order ticket across the counter.` : `${this.customer.name} is coming in…`) : st.open ? 'Waiting for customers… (the catalog and ledger are on the counter)' : st.minutes >= CLOSE_AT ? 'Closing time.' : 'Flip the sign in the window to OPEN to let customers in.';
   }
 
   toggleSign() {
@@ -469,18 +473,25 @@ class Game {
     const req = generateRequest(c, cats, this.state.minutes);
     this.request = req;
     this.bubble = mount(h('div', { class: 'speech' }, h('div', { class: 'who' }, c.name), req.text));
-    this.reqCard = mount(h('div', { class: 'panel request-card col' },
-      h('h3', {}, 'Commission'),
-      h('div', {}, `${c.name} wants a ${req.noun}.`),
+    const stamp = (cls, label, fn) => h('button', { class: 'stamp ' + cls, onclick: e => {
+      if (this.reqCard.classList.contains('stamped')) return;
+      this.reqCard.classList.add('stamped', cls);
+      this.reqCard.querySelector('.stamp-mark').textContent = label;
+      setTimeout(fn, 650);
+      e.stopPropagation();
+    } }, label);
+    this.reqCard = mount(h('div', { class: 'ticket order col' },
+      h('div', { class: 'tk-head' }, h('b', {}, `Order No. ${String(this.state.stats.customers + 1).padStart(3, '0')}`), h('span', {}, `Day ${this.state.day}`)),
+      h('div', { class: 'tk-what' }, `${c.name} — a ${req.noun}`),
       requestMeters(req),
       h('table', { class: 'inv' },
         h('tr', {}, h('td', {}, 'Budget'), h('td', { class: 'money' }, fmtMoney(req.budget))),
         h('tr', {}, h('td', {}, 'Down payment now'), h('td', { class: 'money' }, fmtMoney(req.down))),
         h('tr', {}, h('td', {}, 'Wanted by'), h('td', {}, `${clockText(req.deadline)} (${req.urgency.hours} h)`))),
-      h('div', { class: 'row' },
-        h('button', { class: 'primary grow', onclick: () => this.accept() }, 'Accept — to the fitting room'),
-        h('button', { onclick: () => this.decline() }, 'Decline'))));
+      h('div', { class: 'stamps' }, stamp('accept', 'ACCEPTED', () => this.accept()), stamp('decline', 'DECLINED', () => this.decline())),
+      h('div', { class: 'stamp-mark' })));
     this.placeBubble();
+    this.refreshHUD();
   }
 
   placeBubble() {

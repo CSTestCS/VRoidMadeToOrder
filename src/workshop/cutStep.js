@@ -1,133 +1,182 @@
-import { h, toast, confirmBox, swatch } from '../util/dom.js';
+import * as THREE from 'three';
+import { h, toast } from '../util/dom.js';
 import { MASK_RES } from '../garment/bake.js';
 import { footprint } from '../garment/patterns.js';
-import { getFabricTile, swatchURL } from '../garment/fabricTex.js';
+import { getFabricTile, fabricMaterial } from '../garment/fabricTex.js';
 import { fabricById } from '../game/data.js';
 import { CELL, trimRoll, fabricLabel } from '../game/state.js';
+import { snipSound } from './designStep.js';
 
 const R = MASK_RES;
+const CW = 2048, CH = 970;           // table texture (the cutting mat is 1.9 × 0.9 m)
+const FAB = { x0: 30, x1: 1570, y0: 30, y1: 940 };
+const PILE = { x0: 1610, x1: 2030, y0: 30, y1: 940 };
 
 // ---------------------------------------------------------------------------------------------
-// Cutting step: lay the pattern pieces out on a fabric roll (limited width × length), split
-// pieces if they don't fit, cut them out, discard used fabric off the roll, switch rolls.
+// The cutting table. Bolts of your fabric stand on the shelf behind it; click one to unroll it on
+// the table. Paper pattern pieces wait at the end of the table: drag them onto the cloth, right-click
+// to turn them. Pick up the scissors to cut a piece out (click it), split it (drag across it) or
+// cut off used cloth (drag across the roll).
 // ---------------------------------------------------------------------------------------------
 export class CutStep {
   constructor(ws) {
     this.ws = ws;
     this.roll = null;
-    this.mode = 'move';
     this.scroll = 0;
-    this.zoom = 1;
-    this.sel = null;
+    this.tool = 'hand';
   }
   get g() { return this.ws.garment; }
   get rolls() { return this.ws.game.state.fabrics; }
 
+  build() {
+    const ws = this.ws;
+    const c = document.createElement('canvas'); c.width = CW; c.height = CH;
+    this.canvas = c;
+    this.tex = new THREE.CanvasTexture(c);
+    this.tex.colorSpace = THREE.SRGBColorSpace; this.tex.anisotropy = 8;
+    const mat = new THREE.MeshPhysicalMaterial({ map: this.tex, roughness: 0.85, sheen: 0.3, sheenColor: new THREE.Color(0xffffff), emissive: 0x000000 });
+    const plane = new THREE.Mesh(new THREE.PlaneGeometry(1.9, 0.9), mat);
+    plane.rotation.x = -Math.PI / 2;
+    plane.position.set(-2.6, 0.9395, -4.6);
+    plane.receiveShadow = true;
+    ws.props.add(plane);
+    this.plane = plane;
+    ws.ia.add(plane, {
+      scope: 'workroom', glow: false, cursor: 'default',
+      enabled: () => ws.station === 'table',
+      onDown: (hit, e) => this.down(this.px(hit), e),
+      onDrag: (e, p) => this.drag(p && p.obj === plane ? this.px(p.hit) : null, e),
+      onUp: e => this.up(e),
+      onHover: hit => { this.hover = this.px(hit); if (this.carry || this.tool === 'scissors') this.draw(); },
+      onWheel: e => { if (!this.roll) return; this.scroll = Math.max(-0.1, Math.min(this.roll.length - 0.3, this.scroll + e.deltaY * 0.0012)); this.draw(); },
+      label: hit => this.tipLabel(this.px(hit)), sub: hit => this.tipSub(this.px(hit)),
+    });
+    // shelf of bolts behind the table
+    const lib = ws.game.shop.lib;
+    const shelf = new THREE.Mesh(new THREE.BoxGeometry(2.1, 1.0, 0.3), lib.M_WoodDark);
+    shelf.position.set(-2.6, 0.5, -5.45);
+    shelf.castShadow = shelf.receiveShadow = true;
+    ws.props.add(shelf);
+    this.bolts = new THREE.Group();
+    ws.props.add(this.bolts);
+    // scissors + pattern weights on the end of the table
+    this.scissors = makeScissors();
+    this.scissors.position.set(-1.58, 0.94, -4.3);
+    this.scissors.rotation.y = 0.6;
+    ws.props.add(this.scissors);
+    ws.ia.add(this.scissors, { scope: 'workroom', enabled: () => ws.station === 'table', label: () => this.tool === 'scissors' ? 'Put the scissors down' : 'Fabric shears', sub: 'Click a piece on the cloth to cut it out · drag across a piece to split it · drag across the roll to cut off used cloth', onClick: () => this.setTool(this.tool === 'scissors' ? 'hand' : 'scissors') });
+    const tin = new THREE.Group();
+    for (let i = 0; i < 3; i++) {
+      const w = new THREE.Mesh(new THREE.CylinderGeometry(0.028, 0.028, 0.022, 20), lib.M_Brass);
+      w.position.set((i - 1) * 0.04, 0.011 + (i === 1 ? 0.022 : 0), i === 1 ? 0 : 0.02);
+      w.castShadow = true;
+      tin.add(w);
+    }
+    tin.position.set(-1.6, 0.94, -4.95);
+    ws.props.add(tin);
+    ws.ia.add(tin, { scope: 'workroom', enabled: () => ws.station === 'table', label: 'Pattern weights', sub: 'Click to lay out all waiting pieces on this cloth as tightly as possible', onClick: () => this.autoArrange() });
+  }
+
+  dispose() {}
+
   enter() {
-    this.ws.customer.anim.play('pose');
-    if (!this.roll || !this.rolls.includes(this.roll)) this.roll = this.rolls[0] || null;
+    const ws = this.ws;
+    ws.customer.anim.play('pose');
+    if (!this.roll || !this.rolls.includes(this.roll)) { this.roll = this.rolls[0] || null; this.scroll = 0; }
     this._key = e => {
       if (e.target.tagName === 'INPUT') return;
-      if (e.key === 'r' || e.key === 'R') this.rotateSel();
-      if (e.key === 'Delete' || e.key === 'Backspace') this.unplaceSel();
-      if (e.key === 'Escape') { this.carry = null; this.setMode('move'); }
+      if (e.key === 'r' || e.key === 'R') this.rotateAt();
+      if (e.key === 'Delete' || e.key === 'Backspace') this.unplaceAt();
     };
+    this._ctx = e => { e.preventDefault(); this.rotateAt(); };
     window.addEventListener('keydown', this._key);
-    this.render();
+    ws.engine.canvas.addEventListener('contextmenu', this._ctx);
+    this.refreshBolts();
+    this.renderBelt();
+    this.setTool('hand');
+    this.draw();
   }
-  exit() { window.removeEventListener('keydown', this._key); }
 
-  render() {
-    const ws = this.ws;
-    ws.left.innerHTML = ''; ws.right.innerHTML = ''; ws.right.classList.remove('narrow');
+  escape() { if (this.carry) { this.carry = null; this.draw(); return true; } if (this.tool !== 'hand') { this.setTool('hand'); return true; } return false; }
+
+  exit() {
+    window.removeEventListener('keydown', this._key);
+    this.ws.engine.canvas.removeEventListener('contextmenu', this._ctx);
+    this.setTool('hand');
+  }
+
+  setTool(t) {
+    this.tool = t;
+    this.ws.ia.toolCursor = t === 'scissors' ? 'crosshair' : '';
+    this.ws.engine.canvas.style.cursor = this.ws.ia.toolCursor;
+    this.scissors.visible = t !== 'scissors';
+    this.renderBelt();
+    this.hintNow();
+    this.draw();
+  }
+
+  hintNow() {
     const g = this.g;
-    const pending = g.pieces.filter(p => p.status !== 'cut');
-    const done = g.pieces.filter(p => p.status === 'cut');
-    const left = h('div', { class: 'panel scroll col', style: { flex: 1 } },
-      h('h3', {}, '2 · Cut fabric'),
-      h('div', { class: 'muted' }, 'Pick a fabric, place every pattern piece on it, then cut. Pieces can come from different fabrics.'),
-      h('h4', {}, 'Your fabric'),
-      this.rolls.length ? h('div', { class: 'col' }, this.rolls.map(r => {
-        const f = fabricById(r.type);
-        return h('div', { class: 'card row' + (r === this.roll ? ' selected' : ''), style: { cursor: 'pointer' }, onclick: () => { this.roll = r; this.scroll = 0; this.render(); } },
-          swatch(swatchURL(r.type, r.color)),
-          h('div', { class: 'grow' }, h('b', {}, fabricLabel(r)), h('div', { class: 'muted' }, `${f.width.toFixed(2)} m wide · ${r.length.toFixed(2)} m left · quality ${'★'.repeat(1 + Math.round(f.quality * 4))}`)));
-      })) : h('p', { class: 'muted' }, 'You have no fabric! Buy some from the catalog (top right).'),
-      h('h4', {}, `Pattern pieces (${done.length}/${g.pieces.length} cut)`),
-      h('div', { class: 'pieces-list' }, g.pieces.map(p => this.thumb(p))),
-      h('div', { class: 'muted' }, 'Click a piece, then click on the fabric to place it. R rotates, Delete takes it off the fabric.'),
-      h('hr'),
-      h('div', { class: 'row' },
-        h('button', { class: 'small' + (this.mode === 'split' ? ' active' : ''), onclick: () => this.setMode(this.mode === 'split' ? 'move' : 'split') }, '✂ Split a piece'),
-        h('button', { class: 'small' + (this.mode === 'trim' ? ' active' : ''), onclick: () => this.setMode(this.mode === 'trim' ? 'move' : 'trim') }, '🗑 Trim used fabric'),
-        h('button', { class: 'small', onclick: () => this.autoArrange() }, '⚙ Auto-arrange'),
-        h('button', { class: 'small', onclick: () => this.rotateSel() }, '⟳ Rotate (R)')),
-      this.mode === 'split' ? h('div', { class: 'muted' }, 'Drag a straight line across a placed piece to split it in two. The new edge will be sewn back together.') : null,
-      this.mode === 'trim' ? h('div', { class: 'muted' }, 'Click on the fabric where to cut across the roll; everything above the line is discarded.') : null,
-      h('hr'),
-      h('div', { class: 'row' },
-        h('button', { onclick: () => ws.setStep('design'), disabled: done.length > 0 }, '← Back to design'),
-        h('button', { class: 'primary', disabled: !this.placedHere().length || this.placedHere().some(p => !this.valid(p)), onclick: () => this.cut() }, `Cut ${this.placedHere().length} piece(s)`),
-        h('button', { class: 'primary', disabled: !g.allCut(), onclick: () => ws.setStep('finish') }, 'Next: sew →')),
-      pending.length === 0 ? h('div', { class: 'muted' }, 'All pieces are cut!') : null);
-    ws.left.appendChild(left);
-
-    const box = h('div', { class: 'fabricbox' });
-    const c = h('canvas');
-    box.appendChild(c);
-    this.canvas = c;
-    const f = this.roll ? fabricById(this.roll.type) : null;
-    ws.right.appendChild(h('div', { class: 'panel col', style: { flex: 1, display: 'flex' } },
-      h('div', { class: 'row' }, h('b', { class: 'grow' }, this.roll ? `${fabricLabel(this.roll)} — ${f.width.toFixed(2)} × ${this.roll.length.toFixed(2)} m` : 'No fabric selected'),
-        h('span', { class: 'muted' }, 'wheel: scroll · ctrl+wheel: zoom')),
-      box));
-    this.bind(c);
-    requestAnimationFrame(() => this.draw());
+    if (!g) return;
+    const ws = this.ws;
+    if (!this.rolls.length) ws.hint('You have no fabric — order some from the catalog in the shop.');
+    else if (!this.roll) ws.hint('Click a bolt on the shelf to unroll it.');
+    else if (g.allCut()) ws.hint('Every piece is cut! Take them to the sewing machine (3).');
+    else if (this.tool === 'scissors') ws.hint('Scissors: click a piece to cut it out · drag across a piece to split · drag across the roll to cut off used cloth · Esc: put down');
+    else ws.hint('Drag paper pieces from the end of the table onto the cloth · right-click turns · wheel slides the roll · pick up the shears to cut');
   }
 
-  thumb(p) {
-    const c = document.createElement('canvas');
-    const s = 58 / Math.max(p.w, p.h);
-    c.width = Math.max(1, Math.round(p.w * s)); c.height = Math.max(1, Math.round(p.h * s));
-    c.getContext('2d').drawImage(this.pieceCanvas(p), 0, 0, c.width, c.height);
-    const cls = 'piece-thumb' + (p.status === 'cut' ? ' done' : '') + (this.sel === p || this.carry === p ? ' card selected' : '');
-    return h('div', { class: cls, title: `${p.name}: ${(p.widthM * 100).toFixed(0)} × ${(p.heightM * 100).toFixed(0)} cm`, onclick: () => {
-      if (p.status === 'cut') return;
-      if (!this.roll) { toast('Select a fabric first.'); return; }
-      this.carry = p; this.sel = p; this.setMode('move');
-    } }, c, h('span', { class: 'lbl' }, p.name + (p.status === 'placed' ? ' •' : '')));
+  renderBelt() {
+    const belt = this.ws.belt;
+    belt.innerHTML = '';
+    belt.style.display = '';
+    const g = this.g;
+    const tb = (id, ico, label, title, on) => h('button', { class: 'tool' + (on ? ' held' : ''), title, onclick: () => (typeof id === 'function' ? id() : this.setTool(this.tool === id ? 'hand' : id)) }, h('span', { class: 'ico' }, ico), h('span', { class: 'lbl' }, label));
+    belt.append(
+      tb('hand', '🖐', 'Hand', 'Move pattern pieces', this.tool === 'hand'),
+      tb('scissors', '✂️', 'Shears', 'Cut, split and trim', this.tool === 'scissors'),
+      tb(() => this.autoArrange(), '⚖', 'Weights', 'Lay out every waiting piece automatically', false),
+      tb(() => this.rotateAt(), '⟳', 'Turn', 'Turn the piece under the cursor (or right-click / R)', false),
+      h('span', { class: 'belt-note' }, g ? `${g.pieces.filter(p => p.status === 'cut').length}/${g.pieces.length} cut` : ''));
   }
 
-  pieceCanvas(p, color = '#f2e3c8') {
-    const key = '_pc' + color;
-    if (p[key]) return p[key];
-    const c = document.createElement('canvas'); c.width = p.w; c.height = p.h;
-    const ctx = c.getContext('2d'); const id = ctx.createImageData(p.w, p.h);
-    const col = [parseInt(color.slice(1, 3), 16), parseInt(color.slice(3, 5), 16), parseInt(color.slice(5, 7), 16)];
-    for (let i = 0; i < p.bitmap.length; i++) if (p.bitmap[i]) { id.data[i * 4] = col[0]; id.data[i * 4 + 1] = col[1]; id.data[i * 4 + 2] = col[2]; id.data[i * 4 + 3] = 255; }
-    ctx.putImageData(id, 0, 0);
-    p[key] = c;
-    return c;
+  // ------------------------------------------------------------------ bolts
+  refreshBolts() {
+    const ws = this.ws;
+    for (const b of [...this.bolts.children]) { ws.ia.remove(b); b.traverse(o => { if (o.isMesh) o.geometry.dispose(); }); this.bolts.remove(b); }
+    this.rolls.slice(0, 9).forEach((r, i) => {
+      const f = fabricById(r.type);
+      const rad = 0.03 + 0.045 * Math.min(1, r.length / 5);
+      const grp = new THREE.Group();
+      const body = new THREE.Mesh(new THREE.CylinderGeometry(rad, rad, 0.42, 24), fabricMaterial(r.type, r.color, 1));
+      const core = new THREE.Mesh(new THREE.CylinderGeometry(0.014, 0.014, 0.44, 10), new THREE.MeshStandardMaterial({ color: 0x9a7a52, roughness: 0.9 }));
+      body.castShadow = true;
+      grp.add(body, core);
+      // bolts lie on the shelf, running front to back; the one on the table is pulled forward
+      grp.rotation.x = Math.PI / 2;
+      grp.position.set(-3.5 + i * 0.2, 1.0 + rad, -5.45 + (r === this.roll ? 0.12 : 0));
+      this.bolts.add(grp);
+      ws.ia.add(grp, {
+        scope: 'workroom', enabled: () => ws.station === 'table',
+        label: `${fabricLabel(r)}${r === this.roll ? ' (on the table)' : ''}`,
+        sub: `${f.width.toFixed(2)} m wide · ${r.length.toFixed(2)} m left · quality ${'★'.repeat(1 + Math.round(f.quality * 4))}${r === this.roll ? '' : ' · click to unroll'}`,
+        onClick: () => { this.roll = r; this.scroll = 0; this.carry = null; this.refreshBolts(); this.hintNow(); this.draw(); },
+      });
+    });
   }
-
-  setMode(m) { this.mode = m; this.splitLine = null; this.trimY = null; this.render(); }
-
-  placedHere() { return this.roll ? this.g.pieces.filter(p => p.status === 'placed' && p.place.rollId === this.roll.id) : []; }
 
   // ------------------------------------------------------------------ geometry
-  layout() {
-    const c = this.canvas, r = this.roll;
-    const pad = 20;
-    const scale = (c.width - pad * 2) / r.width * this.zoom; // px per metre
-    return { pad, scale, ox: pad, oy: pad - this.scroll * scale };
-  }
-  toFabric(e) {
-    const rect = this.canvas.getBoundingClientRect();
-    const x = (e.clientX - rect.left) * this.canvas.width / rect.width, y = (e.clientY - rect.top) * this.canvas.height / rect.height;
-    const L = this.layout();
-    return { x: (x - L.ox) / L.scale, y: (y - L.oy) / L.scale, cx: x, cy: y };
-  }
+  px(hit) { return hit && hit.uv ? { x: hit.uv.x * CW, y: (1 - hit.uv.y) * CH } : null; }
+
+  scale() { return this.roll ? (FAB.y1 - FAB.y0) / fabricById(this.roll.type).width : 650; }
+  // fabric metres (fx across the width, fy along the roll) <-> table texture pixels
+  mat() { const s = this.scale(), W = fabricById(this.roll.type).width; return { s, W, e: FAB.x0 - this.scroll * s, f: FAB.y0 + W * s }; }
+  toFabric(p) { const m = this.mat(); return { x: (m.f - p.y) / m.s, y: (p.x - m.e) / m.s }; }
+  toCanvas(fx, fy) { const m = this.mat(); return { x: m.e + fy * m.s, y: m.f - fx * m.s }; }
+  onFabric(p) { return p && p.x >= FAB.x0 && p.x <= FAB.x1 && p.y >= FAB.y0 - 6 && p.y <= FAB.y1 + 6; }
+  inPile(p) { return p && p.x >= PILE.x0 && p.x <= PILE.x1; }
   dims(p, rot) { return rot % 2 ? { W: p.heightM, H: p.widthM } : { W: p.widthM, H: p.heightM }; }
+  placedHere() { return this.roll ? this.g.pieces.filter(p => p.status === 'placed' && p.place.rollId === this.roll.id) : []; }
 
   occupancy(except) {
     const r = this.roll;
@@ -156,97 +205,10 @@ export class CutStep {
     return this.fits(p, p.place.rot, Math.round(p.place.x / CELL), Math.round(p.place.y / CELL), this.occupancy(p));
   }
 
-  // ------------------------------------------------------------------ drawing
-  draw() {
-    const c = this.canvas; if (!c || !c.isConnected) return;
-    const rect = c.getBoundingClientRect();
-    if (c.width !== Math.round(rect.width) || c.height !== Math.round(rect.height)) { c.width = Math.round(rect.width); c.height = Math.round(rect.height); }
-    const ctx = c.getContext('2d');
-    ctx.fillStyle = '#3b2f25'; ctx.fillRect(0, 0, c.width, c.height);
-    // table grain
-    ctx.fillStyle = 'rgba(255,255,255,0.03)'; for (let i = 0; i < c.height; i += 7) ctx.fillRect(0, i, c.width, 2);
-    if (!this.roll) return;
-    const r = this.roll, f = fabricById(r.type), L = this.layout();
-    const tile = getFabricTile(r.type, r.color);
-    // fabric
-    ctx.save();
-    ctx.shadowColor = 'rgba(0,0,0,0.5)'; ctx.shadowBlur = 12;
-    const pat = ctx.createPattern(tile.albedo, 'repeat');
-    const k = L.scale * f.tileM / 512;
-    pat.setTransform(new DOMMatrix([k, 0, 0, k, L.ox, L.oy]));
-    ctx.fillStyle = pat;
-    ctx.fillRect(L.ox, L.oy, r.width * L.scale, r.length * L.scale);
-    ctx.restore();
-    // holes (already cut)
-    if (!this._holesC || this._holesFor !== r || this._holesN !== r.holes.length || this._holesDirty) {
-      const hc = document.createElement('canvas'); hc.width = r.cols; hc.height = Math.max(1, r.rows);
-      const hx = hc.getContext('2d'); const id = hx.createImageData(hc.width, hc.height);
-      for (let i = 0; i < r.holes.length; i++) if (r.holes[i]) { id.data[i * 4] = 59; id.data[i * 4 + 1] = 47; id.data[i * 4 + 2] = 37; id.data[i * 4 + 3] = 255; }
-      hx.putImageData(id, 0, 0);
-      this._holesC = hc; this._holesFor = r; this._holesN = r.holes.length; this._holesDirty = false;
-    }
-    ctx.imageSmoothingEnabled = false;
-    ctx.drawImage(this._holesC, L.ox, L.oy, r.cols * CELL * L.scale, r.rows * CELL * L.scale);
-    ctx.imageSmoothingEnabled = true;
-    // selvedge
-    ctx.strokeStyle = 'rgba(255,255,255,0.35)'; ctx.setLineDash([4, 4]);
-    ctx.strokeRect(L.ox + 0.5, L.oy + 0.5, r.width * L.scale, r.length * L.scale); ctx.setLineDash([]);
-    // ruler
-    ctx.fillStyle = '#e8d8bd'; ctx.font = '11px sans-serif';
-    for (let m = 0; m <= r.length + 0.001; m += 0.1) {
-      const y = L.oy + m * L.scale;
-      if (y < -10 || y > c.height + 10) continue;
-      const major = Math.abs(m - Math.round(m * 2) / 2) < 0.001;
-      ctx.fillRect(L.ox - (major ? 12 : 6), y, major ? 12 : 6, 1);
-      if (major) ctx.fillText(m.toFixed(1) + 'm', 2, y - 2);
-    }
-    // placed pieces
-    for (const p of this.placedHere()) this.drawPiece(ctx, p, p.place, L, this.valid(p), p === this.sel);
-    // carried piece
-    if (this.carry && this.hover) {
-      const rot = this.carryRot || 0, d = this.dims(this.carry, rot);
-      const pl = { x: Math.round((this.hover.x - d.W / 2) / CELL) * CELL, y: Math.round((this.hover.y - d.H / 2) / CELL) * CELL, rot };
-      const ok = this.fits(this.carry, rot, Math.round(pl.x / CELL), Math.round(pl.y / CELL), this.occupancy(this.carry));
-      ctx.globalAlpha = 0.75; this.drawPiece(ctx, this.carry, pl, L, ok, true); ctx.globalAlpha = 1;
-    }
-    if (this.splitLine) {
-      ctx.strokeStyle = '#ff4060'; ctx.lineWidth = 2; ctx.setLineDash([8, 4]);
-      ctx.beginPath(); ctx.moveTo(this.splitLine[0], this.splitLine[1]); ctx.lineTo(this.splitLine[2], this.splitLine[3]); ctx.stroke(); ctx.setLineDash([]);
-    }
-    if (this.mode === 'trim' && this.trimY !== null && this.trimY !== undefined) {
-      const y = L.oy + this.trimY * L.scale;
-      ctx.fillStyle = 'rgba(200,40,40,0.25)'; ctx.fillRect(L.ox, L.oy, r.width * L.scale, y - L.oy);
-      ctx.strokeStyle = '#ff4060'; ctx.lineWidth = 2; ctx.beginPath(); ctx.moveTo(L.ox - 10, y); ctx.lineTo(L.ox + r.width * L.scale + 10, y); ctx.stroke();
-      ctx.fillStyle = '#fff'; ctx.fillText(`✂ discard ${this.trimY.toFixed(2)} m`, L.ox + 6, y - 6);
-    }
-  }
-
-  drawPiece(ctx, p, pl, L, ok, selected) {
-    const W = p.widthM * L.scale, H = p.heightM * L.scale;
-    const X = L.ox + pl.x * L.scale, Y = L.oy + pl.y * L.scale;
-    ctx.save();
-    const rot = pl.rot | 0;
-    if (rot === 1) { ctx.translate(X + H, Y); ctx.rotate(Math.PI / 2); }
-    else if (rot === 2) { ctx.translate(X + W, Y + H); ctx.rotate(Math.PI); }
-    else if (rot === 3) { ctx.translate(X, Y + W); ctx.rotate(-Math.PI / 2); }
-    else ctx.translate(X, Y);
-    ctx.globalAlpha *= 0.55;
-    ctx.drawImage(this.pieceCanvas(p, ok ? (selected ? '#ffe08a' : '#fff6e0') : '#ff4050'), 0, 0, W, H);
-    ctx.globalAlpha /= 0.55;
-    ctx.strokeStyle = ok ? (selected ? '#ffcc33' : '#ffffff') : '#ff2040'; ctx.lineWidth = 1.5; ctx.setLineDash([5, 3]);
-    ctx.strokeRect(0, 0, W, H); ctx.setLineDash([]);
-    ctx.restore();
-    ctx.fillStyle = '#1b130c'; ctx.font = 'bold 13px sans-serif';
-    const d = this.dims(p, rot);
-    ctx.fillText(p.name, X + d.W * L.scale / 2 - 4, Y + d.H * L.scale / 2 + 4);
-  }
-
-  // ------------------------------------------------------------------ interaction
   pieceUnder(fx, fy) {
     for (const p of this.placedHere().reverse()) {
       const d = this.dims(p, p.place.rot);
       if (fx >= p.place.x && fy >= p.place.y && fx <= p.place.x + d.W && fy <= p.place.y + d.H) {
-        // test bitmap
         const fp = footprint(p, p.place.rot, CELL);
         const cx = Math.floor((fx - p.place.x) / CELL), cy = Math.floor((fy - p.place.y) / CELL);
         if (cx >= 0 && cy >= 0 && cx < fp.w && cy < fp.h && fp.g[cy * fp.w + cx]) return p;
@@ -255,79 +217,266 @@ export class CutStep {
     return null;
   }
 
-  bind(c) {
-    c.addEventListener('contextmenu', e => { e.preventDefault(); if (this.carry) { this.carryRot = ((this.carryRot || 0) + 1) % 4; this.draw(); } else this.rotateSel(); });
-    c.addEventListener('wheel', e => {
-      e.preventDefault();
-      if (!this.roll) return;
-      if (e.ctrlKey) this.zoom = Math.min(4, Math.max(0.3, this.zoom * (e.deltaY < 0 ? 1.1 : 1 / 1.1)));
-      else this.scroll = Math.max(-0.2, Math.min(this.roll.length, this.scroll + e.deltaY * 0.0015 / this.zoom));
-      this.draw();
-    }, { passive: false });
-    let drag = null;
-    c.addEventListener('pointerdown', e => {
-      if (!this.roll || e.button !== 0) return;
-      const f = this.toFabric(e);
-      if (this.mode === 'trim') { this.trimY = Math.max(0, Math.min(this.roll.length, f.y)); this.draw(); this.confirmTrim(); return; }
-      if (this.mode === 'split') { drag = { split: true, x0: f.cx, y0: f.cy }; this.splitLine = [f.cx, f.cy, f.cx, f.cy]; return; }
-      if (this.carry) { this.drop(f); return; }
-      const p = this.pieceUnder(f.x, f.y);
-      this.sel = p;
-      if (p) drag = { p, dx: f.x - p.place.x, dy: f.y - p.place.y };
-      this.draw();
-    });
-    c.addEventListener('pointermove', e => {
-      if (!this.roll) return;
-      const f = this.toFabric(e);
-      this.hover = f;
-      if (this.mode === 'trim') { this.trimY = Math.max(0, Math.min(this.roll.length, f.y)); this.draw(); return; }
-      if (drag && drag.split) { this.splitLine = [drag.x0, drag.y0, f.cx, f.cy]; this.draw(); return; }
-      if (drag && drag.p) {
-        drag.p.place.x = Math.round((f.x - drag.dx) / CELL) * CELL; drag.p.place.y = Math.round((f.y - drag.dy) / CELL) * CELL;
+  // pending pieces laid out at the end of the table
+  pileSlots() {
+    const pend = this.g ? this.g.pieces.filter(p => p.status === 'pending') : [];
+    const slots = [];
+    const w = PILE.x1 - PILE.x0 - 20;
+    let y = PILE.y0 + 40;
+    const maxH = (PILE.y1 - PILE.y0 - 60) / Math.max(1, pend.length) - 10;
+    for (const p of pend) {
+      const ps = Math.min(w / p.widthM, Math.max(30, maxH) / p.heightM, this.scale());
+      const pw = p.widthM * ps, ph = p.heightM * ps;
+      slots.push({ p, x: PILE.x0 + 10 + (w - pw) / 2, y, w: pw, h: ph });
+      y += ph + 10;
+    }
+    return slots;
+  }
+
+  // ------------------------------------------------------------------ drawing
+  draw() {
+    const ctx = this.canvas.getContext('2d');
+    ctx.setTransform(1, 0, 0, 1, 0, 0);
+    ctx.fillStyle = '#2f5a46'; ctx.fillRect(0, 0, CW, CH);
+    // cutting-mat grid
+    ctx.strokeStyle = 'rgba(255,255,255,0.12)'; ctx.lineWidth = 1;
+    for (let x = 0; x < CW; x += 27) { ctx.beginPath(); ctx.moveTo(x, 0); ctx.lineTo(x, CH); ctx.stroke(); }
+    for (let y = 0; y < CH; y += 27) { ctx.beginPath(); ctx.moveTo(0, y); ctx.lineTo(CW, y); ctx.stroke(); }
+    ctx.fillStyle = 'rgba(255,255,255,0.35)'; ctx.font = '18px sans-serif';
+    for (let x = 0, n = 0; x < CW; x += 108, n += 4) ctx.fillText(String(n), x + 2, CH - 6);
+    if (!this.g) { this.tex.needsUpdate = true; return; }
+    if (this.roll) this.drawRoll(ctx);
+    else {
+      ctx.fillStyle = 'rgba(255,255,255,0.7)'; ctx.font = 'italic 48px Georgia'; ctx.textAlign = 'center';
+      ctx.fillText(this.rolls.length ? 'Click a bolt on the shelf to unroll it here' : 'No fabric — order some from the catalog', (FAB.x0 + FAB.x1) / 2, CH / 2);
+      ctx.textAlign = 'left';
+    }
+    // pattern paper waiting at the end of the table
+    ctx.setTransform(1, 0, 0, 1, 0, 0);
+    ctx.fillStyle = 'rgba(240,230,205,0.18)'; ctx.fillRect(PILE.x0, PILE.y0, PILE.x1 - PILE.x0, PILE.y1 - PILE.y0);
+    ctx.fillStyle = '#f3ead6'; ctx.font = 'bold 26px Georgia'; ctx.fillText('Pattern pieces', PILE.x0 + 12, PILE.y0 + 28);
+    for (const s of this.pileSlots()) {
+      if (s.p === this.carry) continue;
+      ctx.save();
+      ctx.shadowColor = 'rgba(0,0,0,0.4)'; ctx.shadowBlur = 6; ctx.shadowOffsetY = 3;
+      ctx.drawImage(pieceCanvas(s.p, '#f7f0dc'), s.x, s.y, s.w, s.h);
+      ctx.restore();
+      ctx.fillStyle = '#5a4630'; ctx.font = 'bold 20px sans-serif'; ctx.fillText(s.p.name, s.x + 4, s.y + 20);
+    }
+    const done = this.g.pieces.filter(p => p.status === 'cut').length;
+    ctx.fillStyle = '#f3ead6'; ctx.font = '22px Georgia';
+    ctx.fillText(`${done} of ${this.g.pieces.length} cut`, PILE.x0 + 12, PILE.y1 - 12);
+    // carried piece follows the cursor
+    if (this.carry && this.hover) {
+      if (this.roll && this.onFabric(this.hover)) {
+        const pl = this.dropPlace(this.hover);
+        const ok = this.fits(this.carry, pl.rot, Math.round(pl.x / CELL), Math.round(pl.y / CELL), this.occupancy(this.carry));
+        this.withFabric(ctx, () => this.drawPiece(ctx, this.carry, pl, ok, true, 0.75));
+      } else {
+        const s = this.scale(), d = this.dims(this.carry, this.carryRot || 0);
+        ctx.globalAlpha = 0.8;
+        ctx.drawImage(pieceCanvas(this.carry, '#f7f0dc'), this.hover.x - d.H * s / 2, this.hover.y - d.W * s / 2, this.carry.widthM * s, this.carry.heightM * s);
+        ctx.globalAlpha = 1;
       }
+    }
+    // scissors line
+    if (this.cutLine) {
+      ctx.setTransform(1, 0, 0, 1, 0, 0);
+      ctx.strokeStyle = '#ffeb7a'; ctx.lineWidth = 4; ctx.setLineDash([14, 8]);
+      ctx.beginPath(); ctx.moveTo(this.cutLine.a.x, this.cutLine.a.y); ctx.lineTo(this.cutLine.b.x, this.cutLine.b.y); ctx.stroke(); ctx.setLineDash([]);
+    }
+    this.tex.needsUpdate = true;
+  }
+
+  withFabric(ctx, fn) {
+    const m = this.mat();
+    ctx.save();
+    ctx.beginPath(); ctx.rect(FAB.x0, FAB.y0 - 10, FAB.x1 - FAB.x0, FAB.y1 - FAB.y0 + 20); ctx.clip();
+    ctx.setTransform(0, -m.s, m.s, 0, m.e, m.f);
+    fn(m);
+    ctx.restore();
+  }
+
+  drawRoll(ctx) {
+    const r = this.roll, f = fabricById(r.type);
+    const tile = getFabricTile(r.type, r.color);
+    this.withFabric(ctx, m => {
+      ctx.save();
+      ctx.shadowColor = 'rgba(0,0,0,0.5)'; ctx.shadowBlur = 14;
+      const pat = ctx.createPattern(tile.albedo, 'repeat');
+      const k = f.tileM / 512;
+      pat.setTransform(new DOMMatrix([k, 0, 0, k, 0, 0]));
+      ctx.fillStyle = pat;
+      ctx.fillRect(0, 0, f.width, r.length);
+      ctx.restore();
+      // holes left by earlier cuts
+      if (!this._holesC || this._holesFor !== r || this._holesN !== r.holes.length || this._holesDirty) {
+        const hc = document.createElement('canvas'); hc.width = r.cols; hc.height = Math.max(1, r.rows);
+        const hx = hc.getContext('2d'); const id = hx.createImageData(hc.width, hc.height);
+        for (let i = 0; i < r.holes.length; i++) if (r.holes[i]) { id.data[i * 4] = 47; id.data[i * 4 + 1] = 90; id.data[i * 4 + 2] = 70; id.data[i * 4 + 3] = 255; }
+        hx.putImageData(id, 0, 0);
+        this._holesC = hc; this._holesFor = r; this._holesN = r.holes.length; this._holesDirty = false;
+      }
+      ctx.imageSmoothingEnabled = false;
+      ctx.drawImage(this._holesC, 0, 0, r.cols * CELL, r.rows * CELL);
+      ctx.imageSmoothingEnabled = true;
+      ctx.strokeStyle = 'rgba(255,255,255,0.4)'; ctx.lineWidth = 2 / m.s; ctx.setLineDash([6 / m.s, 6 / m.s]);
+      ctx.strokeRect(0, 0, f.width, r.length); ctx.setLineDash([]);
+      for (const p of this.placedHere()) if (p !== this.dragging) this.drawPiece(ctx, p, p.place, this.valid(p), false, 1);
+      if (this.dragging) this.drawPiece(ctx, this.dragging, this.dragging.place, this.valid(this.dragging), true, 0.85);
+    });
+    // the rolled-up rest of the bolt and a length ruler along the near edge
+    ctx.setTransform(1, 0, 0, 1, 0, 0);
+    const end = this.toCanvas(0, r.length);
+    if (end.x < FAB.x1) {
+      const grd = ctx.createLinearGradient(end.x, 0, end.x + 34, 0);
+      grd.addColorStop(0, 'rgba(0,0,0,0.35)'); grd.addColorStop(1, 'rgba(0,0,0,0)');
+      ctx.fillStyle = grd; ctx.fillRect(end.x, FAB.y0, 34, FAB.y1 - FAB.y0);
+    }
+    ctx.fillStyle = '#f3ead6'; ctx.font = '20px sans-serif';
+    for (let mm = Math.ceil(this.scroll * 10) / 10; mm <= r.length + 1e-6; mm += 0.1) {
+      const c = this.toCanvas(0, mm);
+      if (c.x > FAB.x1) break;
+      const major = Math.abs(mm - Math.round(mm * 2) / 2) < 1e-3;
+      ctx.fillRect(c.x, FAB.y1 + 4, 2, major ? 22 : 10);
+      if (major) ctx.fillText(mm.toFixed(1) + ' m', c.x + 4, FAB.y1 + 24);
+    }
+    ctx.font = 'bold 26px Georgia'; ctx.fillStyle = '#f3ead6';
+    ctx.fillText(`${fabricLabel(r)} · ${f.width.toFixed(2)} × ${r.length.toFixed(2)} m`, FAB.x0, FAB.y0 - 6);
+  }
+
+  drawPiece(ctx, p, pl, ok, selected, alpha) {
+    const W = p.widthM, H = p.heightM;
+    ctx.save();
+    const rot = pl.rot | 0;
+    ctx.translate(pl.x, pl.y);
+    if (rot === 1) { ctx.translate(H, 0); ctx.rotate(Math.PI / 2); }
+    else if (rot === 2) { ctx.translate(W, H); ctx.rotate(Math.PI); }
+    else if (rot === 3) { ctx.translate(0, W); ctx.rotate(-Math.PI / 2); }
+    ctx.globalAlpha = 0.7 * alpha;
+    ctx.drawImage(pieceCanvas(p, ok ? (selected ? '#ffd56a' : '#e8cf8a') : '#ff4050'), 0, 0, W, H);
+    ctx.globalAlpha = 1;
+    ctx.restore();
+  }
+
+  // ------------------------------------------------------------------ pointer
+  dropPlace(px) {
+    const rot = this.carryRot || 0, d = this.dims(this.carry, rot);
+    const f = this.toFabric(px);
+    return { x: Math.round((f.x - d.W / 2) / CELL) * CELL, y: Math.round((f.y - d.H / 2) / CELL) * CELL, rot };
+  }
+
+  down(px, e) {
+    if (!px || !this.g) return;
+    if (this.tool === 'scissors') { this.cutLine = { a: px, b: px }; return; }
+    if (this.inPile(px)) {
+      const s = this.pileSlots().find(s => px.x >= s.x && px.x <= s.x + s.w && px.y >= s.y && px.y <= s.y + s.h);
+      if (s) { this.carry = s.p; this.carryRot = this.carryRot || 0; this.hover = px; this.draw(); }
+      return;
+    }
+    if (this.roll && this.onFabric(px)) {
+      const f = this.toFabric(px);
+      const p = this.pieceUnder(f.x, f.y);
+      if (p) { this.dragging = p; this.dragOff = { x: f.x - p.place.x, y: f.y - p.place.y }; this.draw(); }
+    }
+  }
+
+  drag(px) {
+    if (!px) return;
+    this.hover = px;
+    if (this.cutLine) { this.cutLine.b = px; this.draw(); return; }
+    if (this.dragging && this.onFabric(px)) {
+      const f = this.toFabric(px);
+      this.dragging.place.x = Math.round((f.x - this.dragOff.x) / CELL) * CELL;
+      this.dragging.place.y = Math.round((f.y - this.dragOff.y) / CELL) * CELL;
+    }
+    this.draw();
+  }
+
+  up() {
+    const px = this.hover;
+    if (this.cutLine) {
+      const { a, b } = this.cutLine;
+      this.cutLine = null;
+      if (Math.hypot(b.x - a.x, b.y - a.y) < 12) this.snipAt(a);
+      else this.scissorLine(a, b);
       this.draw();
-    });
-    c.addEventListener('pointerup', e => {
-      if (drag && drag.split) {
-        const f = this.toFabric(e);
-        const L = this.layout();
-        const a = { x: (drag.x0 - L.ox) / L.scale, y: (drag.y0 - L.oy) / L.scale }, b = { x: f.x, y: f.y };
-        this.splitLine = null;
-        if (Math.hypot(b.x - a.x, b.y - a.y) > 0.02) this.doSplit(a, b);
-        else this.draw();
-      } else if (drag && drag.p) this.render();
-      drag = null;
-    });
-    c.addEventListener('pointerleave', () => { this.hover = null; this.draw(); });
+      return;
+    }
+    if (this.carry) {
+      if (this.roll && this.onFabric(px)) {
+        const p = this.carry, pl = this.dropPlace(px);
+        p.place = { rollId: this.roll.id, type: this.roll.type, color: this.roll.color, ...pl };
+        p.status = 'placed';
+        if (!this.valid(p)) toast('That overlaps another piece or hangs off the cloth — move it before cutting.', 'bad');
+      }
+      this.carry = null;
+      this.draw();
+      return;
+    }
+    if (this.dragging) {
+      if (px && this.inPile(px)) { this.dragging.status = 'pending'; this.dragging.place = null; }
+      this.dragging = null;
+      this.draw();
+    }
   }
 
-  drop(f) {
-    const p = this.carry, rot = this.carryRot || 0, d = this.dims(p, rot);
-    p.place = { rollId: this.roll.id, type: this.roll.type, color: this.roll.color, x: Math.round((f.x - d.W / 2) / CELL) * CELL, y: Math.round((f.y - d.H / 2) / CELL) * CELL, rot };
-    p.status = 'placed';
-    this.carry = null; this.sel = p;
-    this.render();
+  tipLabel(px) {
+    if (!px || !this.g) return null;
+    if (this.inPile(px)) { const s = this.pileSlots().find(s => px.x >= s.x && px.x <= s.x + s.w && px.y >= s.y && px.y <= s.y + s.h); return s ? `Pattern piece ${s.p.name}` : null; }
+    if (this.roll && this.onFabric(px)) { const f = this.toFabric(px); const p = this.pieceUnder(f.x, f.y); return p ? `Piece ${p.name}${this.valid(p) ? '' : ' (overlapping!)'}` : null; }
+    return null;
+  }
+  tipSub(px) {
+    if (!px || !this.g) return null;
+    if (this.inPile(px)) { const s = this.pileSlots().find(s => px.x >= s.x && px.x <= s.x + s.w && px.y >= s.y && px.y <= s.y + s.h); return s ? `${(s.p.widthM * 100).toFixed(0)} × ${(s.p.heightM * 100).toFixed(0)} cm · drag it onto the cloth` : null; }
+    if (this.roll && this.onFabric(px)) { const f = this.toFabric(px); const p = this.pieceUnder(f.x, f.y); return p ? (this.tool === 'scissors' ? 'Click to cut it out' : 'Drag to move · right-click to turn · drag back to the paper pile to lift it') : null; }
+    return null;
   }
 
-  rotateSel() {
-    const p = this.sel;
+  rotateAt() {
     if (this.carry) { this.carryRot = ((this.carryRot || 0) + 1) % 4; this.draw(); return; }
-    if (!p || p.status !== 'placed') return;
+    const px = this.hover;
+    if (!px || !this.roll || !this.onFabric(px)) return;
+    const f = this.toFabric(px);
+    const p = this.pieceUnder(f.x, f.y);
+    if (!p) return;
     const d0 = this.dims(p, p.place.rot);
     p.place.rot = (p.place.rot + 1) % 4;
     const d1 = this.dims(p, p.place.rot);
     p.place.x = Math.round((p.place.x + d0.W / 2 - d1.W / 2) / CELL) * CELL; p.place.y = Math.round((p.place.y + d0.H / 2 - d1.H / 2) / CELL) * CELL;
-    this.render();
+    this.draw();
   }
 
-  unplaceSel() {
-    const p = this.sel;
-    if (!p || p.status !== 'placed') return;
-    p.status = 'pending'; p.place = null; this.sel = null;
-    this.render();
+  unplaceAt() {
+    const px = this.hover;
+    if (!px || !this.roll || !this.onFabric(px)) return;
+    const f = this.toFabric(px);
+    const p = this.pieceUnder(f.x, f.y);
+    if (p) { p.status = 'pending'; p.place = null; this.draw(); }
   }
 
-  // fabric-space point -> piece mask pixel (inverse of the placement)
+  // ------------------------------------------------------------------ scissors
+  snipAt(px) {
+    if (!this.roll || !this.onFabric(px)) return;
+    const f = this.toFabric(px);
+    const p = this.pieceUnder(f.x, f.y);
+    if (!p) { toast('Click a pattern piece on the cloth to cut it out.'); return; }
+    this.cut([p]);
+  }
+
+  scissorLine(a, b) {
+    if (!this.roll || !this.onFabric(a) || !this.onFabric(b)) return;
+    const fa = this.toFabric(a), fb = this.toFabric(b);
+    let target = null;
+    for (let t = 0; t <= 1 && !target; t += 0.02) target = this.pieceUnder(fa.x + (fb.x - fa.x) * t, fa.y + (fb.y - fa.y) * t);
+    if (target) { this.doSplit(fa, fb); return; }
+    // a cut straight across the roll: discard everything before it
+    const W = fabricById(this.roll.type).width;
+    if (Math.abs(fb.x - fa.x) > W * 0.6) this.trimAt((fa.y + fb.y) / 2);
+    else toast('Drag across a piece to split it, or all the way across the cloth to cut off the used part.');
+  }
+
   toMask(p, fx, fy) {
     const pl = p.place, W = p.widthM, H = p.heightM;
     const x = fx - pl.x, y = fy - pl.y;
@@ -342,20 +491,15 @@ export class CutStep {
   }
 
   doSplit(a, b) {
-    const mid = { x: (a.x + b.x) / 2, y: (a.y + b.y) / 2 };
-    // find a placed piece crossed by the line
     let target = null;
     for (let t = 0; t <= 1 && !target; t += 0.02) target = this.pieceUnder(a.x + (b.x - a.x) * t, a.y + (b.y - a.y) * t);
-    if (!target) { toast('Draw the line across a piece on the fabric.'); this.draw(); return; }
-    void mid;
-    // extend the line well past the piece
+    if (!target) return;
     const dx = b.x - a.x, dy = b.y - a.y, len = Math.hypot(dx, dy);
     const ext = Math.max(target.widthM, target.heightM) * 2 / len;
     const A = this.toMask(target, a.x - dx * ext, a.y - dy * ext), B = this.toMask(target, b.x + dx * ext, b.y + dy * ext);
     const parent = target;
     const parts = this.g.split(parent, A[0], A[1], B[0], B[1]);
-    if (!parts) { toast('That line does not divide the piece.'); this.draw(); return; }
-    // keep the new pieces where the parent was on the fabric
+    if (!parts) { toast('That line does not divide the piece.'); return; }
     for (const s of parts) {
       const corners = [[s.x, s.y], [s.x + s.w, s.y], [s.x, s.y + s.h], [s.x + s.w, s.y + s.h]].map(([mx, my]) => {
         const lx = (mx - parent.x) * parent.su / R, ly = (my - parent.y) * parent.sv / R;
@@ -365,29 +509,31 @@ export class CutStep {
       s.place = { ...parent.place, x: Math.round((parent.place.x + Math.min(...corners.map(c => c[0]))) / CELL) * CELL, y: Math.round((parent.place.y + Math.min(...corners.map(c => c[1]))) / CELL) * CELL };
       s.status = 'placed';
     }
+    snipSound();
     this.ws.spend(2);
-    toast(`Piece ${parent.name} split into ${parts.map(p => p.name).join(' + ')}`);
-    this.sel = null;
-    this.render();
+    toast(`Piece ${parent.name} split into ${parts.map(p => p.name).join(' + ')} — the new edge will be sewn back together.`);
+    this.renderBelt();
   }
 
-  async confirmTrim() {
-    const r = this.roll, y = this.trimY;
+  trimAt(y) {
+    const r = this.roll;
     const rows = Math.round(y / CELL);
+    if (rows <= 0) return;
     const lost = this.placedHere().filter(p => p.place.y < y);
-    const ok = await confirmBox('Trim fabric', `Cut across the roll at ${y.toFixed(2)} m and throw away everything above the line${lost.length ? ` (${lost.length} placed piece(s) there go back to the pile)` : ''}?`, 'Cut & discard');
-    if (!ok) { this.setMode('move'); return; }
     for (const p of lost) { p.status = 'pending'; p.place = null; }
     trimRoll(r, rows);
     for (const p of this.placedHere()) p.place.y = Math.round((p.place.y - rows * CELL) / CELL) * CELL;
     this._holesDirty = true;
-    if (r.rows <= 0) { this.rolls.splice(this.rolls.indexOf(r), 1); this.roll = this.rolls[0] || null; toast('That roll is used up.'); }
+    this.scroll = 0;
+    snipSound();
+    toast(`Cut off ${y.toFixed(2)} m of used cloth${lost.length ? ` (${lost.length} piece(s) went back to the pile)` : ''}.`);
+    if (r.rows <= 0) { this.rolls.splice(this.rolls.indexOf(r), 1); this.roll = this.rolls[0] || null; toast('That bolt is used up.'); }
+    this.refreshBolts();
     this.ws.spend(2);
-    this.setMode('move');
   }
 
   autoArrange() {
-    if (!this.roll) return;
+    if (!this.roll || !this.g) { toast('Unroll a bolt first.'); return; }
     const pend = this.g.pieces.filter(p => p.status === 'pending').sort((a, b) => b.areaM2 - a.areaM2);
     if (!pend.length) { toast('Nothing left to place.'); return; }
     const r = this.roll;
@@ -406,13 +552,13 @@ export class CutStep {
         p.status = 'placed'; placed++;
       }
     }
-    toast(placed ? `Placed ${placed} piece(s).` : 'No room on this fabric — try splitting pieces or another roll.', placed ? '' : 'bad');
-    this.render();
+    toast(placed ? `Weighted down ${placed} piece(s).` : 'No room on this cloth — split pieces or use another bolt.', placed ? '' : 'bad');
+    this.draw();
   }
 
-  cut() {
-    const r = this.roll, list = this.placedHere();
-    if (list.some(p => !this.valid(p))) { toast('Some pieces overlap or hang off the fabric.', 'bad'); return; }
+  cut(list) {
+    const r = this.roll;
+    if (list.some(p => !this.valid(p))) { toast('That piece overlaps another or hangs off the cloth.', 'bad'); return; }
     for (const p of list) {
       const fp = footprint(p, p.place.rot, CELL);
       const x0 = Math.round(p.place.x / CELL), y0 = Math.round(p.place.y / CELL);
@@ -421,9 +567,51 @@ export class CutStep {
       p.fabricQuality = fabricById(r.type).quality;
     }
     this._holesDirty = true;
-    this.ws.spend(6 + list.length * 3);
-    toast(`Cut ${list.length} piece(s) from the ${fabricLabel(r)}.`, 'good');
+    snipSound();
+    this.ws.spend(4 + list.length * 3);
     this.ws.garment.refreshMaterial();
-    this.render();
+    this.renderBelt();
+    this.ws.drawDock();
+    this.hintNow();
+    if (this.g.allCut()) toast('All pieces cut! On to the sewing machine.', 'good');
+    this.draw();
   }
+}
+
+function pieceCanvas(p, color) {
+  const key = '_pc' + color;
+  if (p[key]) return p[key];
+  const c = document.createElement('canvas'); c.width = p.w; c.height = p.h;
+  const ctx = c.getContext('2d'); const id = ctx.createImageData(p.w, p.h);
+  const col = [parseInt(color.slice(1, 3), 16), parseInt(color.slice(3, 5), 16), parseInt(color.slice(5, 7), 16)];
+  const on = (x, y) => x >= 0 && y >= 0 && x < p.w && y < p.h && p.bitmap[y * p.w + x];
+  for (let y = 0; y < p.h; y++) for (let x = 0; x < p.w; x++) {
+    const i = y * p.w + x;
+    if (!p.bitmap[i]) continue;
+    // pencil line along the pattern's edge so it reads as paper on any cloth
+    const edge = !on(x - 1, y) || !on(x + 1, y) || !on(x, y - 1) || !on(x, y + 1);
+    const c = edge ? [70, 45, 25] : col;
+    id.data[i * 4] = c[0]; id.data[i * 4 + 1] = c[1]; id.data[i * 4 + 2] = c[2]; id.data[i * 4 + 3] = 255;
+  }
+  ctx.putImageData(id, 0, 0);
+  p[key] = c;
+  return c;
+}
+
+function makeScissors() {
+  const g = new THREE.Group();
+  const steel = new THREE.MeshPhysicalMaterial({ color: 0xd8dde2, metalness: 1, roughness: 0.22 });
+  const handle = new THREE.MeshPhysicalMaterial({ color: 0x1c1c22, roughness: 0.5, clearcoat: 0.6 });
+  for (const s of [-1, 1]) {
+    const blade = new THREE.Mesh(new THREE.BoxGeometry(0.15, 0.004, 0.012), steel);
+    blade.position.set(0.075, 0.004, 0); blade.rotation.y = s * 0.12;
+    const ring = new THREE.Mesh(new THREE.TorusGeometry(0.022, 0.006, 8, 18), handle);
+    ring.rotation.x = Math.PI / 2; ring.position.set(-0.035, 0.006, s * 0.024);
+    g.add(blade, ring);
+  }
+  const pivot = new THREE.Mesh(new THREE.CylinderGeometry(0.005, 0.005, 0.012, 10), steel);
+  pivot.position.set(0, 0.006, 0);
+  g.add(pivot);
+  g.traverse(o => { if (o.isMesh) o.castShadow = true; });
+  return g;
 }

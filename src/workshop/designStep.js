@@ -1,130 +1,167 @@
 import * as THREE from 'three';
-import { h, toast, sliderRow, promptBox, confirmBox } from '../util/dom.js';
+import { h, toast, sliderRow, confirmBox } from '../util/dom.js';
 import { MASK_RES } from '../garment/bake.js';
-import { islandMap } from '../garment/patterns.js';
+import { islandMap, pieceAt } from '../garment/patterns.js';
 import { Garment } from './garment.js';
-import { uid } from '../util/rand.js';
 import { CATEGORY_LABEL } from './labels.js';
+import { roundRect } from '../engine/interact.js';
+import { threadById, ribbonById, buttonById, EMBROIDERY_MOTIFS, BORDER_STYLES, fabricById } from '../game/data.js';
+import { threadLabel, ribbonLabel, buttonLabel, CELL } from '../game/state.js';
 
 // ---------------------------------------------------------------------------------------------
-// Design step: choose a template (built-in, imported or one of your saved designs), shape it with
-// shape keys, and mask it on the hologram / UV layout. Finishing adds it to your template list.
+// The fitting dais. Patterns hang on a pinboard: take one and it appears as a hologram on the
+// customer. Shape it by dragging the glowing handles, cut it with chalk, scissors, the hem line
+// and necklines from the stencil tray, all directly on the body. After sewing, the same spot is used
+// to decorate: embroidery hoop, border stitches, trims, pockets and buttons go straight on.
 // ---------------------------------------------------------------------------------------------
 
 const NECKLINES = ['V-neck', 'Scoop', 'Square', 'Sweetheart', 'Boat', 'Keyhole', 'Halter', 'Off-shoulder'];
+const DESIGN_TOOLS = [
+  { id: 'hand', icon: '🖐', label: 'Hand', tip: 'Drag the glowing handles to reshape · drag elsewhere to look around' },
+  { id: 'chalk', icon: '🖍', label: 'Chalk', tip: 'Paint over the hologram to cut that part away · wheel: chalk size' },
+  { id: 'needle', icon: '🪡', label: 'Patch', tip: 'Paint to put fabric back · wheel: size' },
+  { id: 'scissors', icon: '✂️', label: 'Scissors', tip: 'Draw a loop around what to cut away (front layer) · Shift: through both layers' },
+  { id: 'hem', icon: '📏', label: 'Hem line', tip: 'Point at a height and click to cut everything below · Shift-click cuts above · wheel: tilt' },
+  { id: 'snip', icon: '✄', label: 'Snip', tip: 'Click on a sleeve or trouser leg to shorten it there' },
+  { id: 'stencil', icon: '◠', label: 'Stencils', tip: 'Drag a neckline from the tray onto the body: drop height sets the depth · wheel while dragging: width' },
+];
+const DECO_TOOLS = [
+  { id: 'hand', icon: '🖐', label: 'Look', tip: 'Drag to look around' },
+  { id: 'motif', icon: '⭕', label: 'Hoop', tip: 'Click to embroider the motif · wheel: size' },
+  { id: 'border', icon: '〰', label: 'Edge stitch', tip: 'Click near an edge to stitch along it · Shift-click: every open edge' },
+  { id: 'trim', icon: '🎀', label: 'Trim', tip: 'Click an edge to bind it with ribbon · Shift-click: every open edge' },
+  { id: 'pocket', icon: '▢', label: 'Pocket', tip: 'Click to sew a pocket on · wheel: size' },
+  { id: 'button', icon: '●', label: 'Button', tip: 'Click to sew on a button · wheel: size' },
+];
 
 export class DesignStep {
   constructor(ws) {
     this.ws = ws;
-    this.tool = 'orbit';
+    this.tool = 'hand';
     this.brush = 0.035;
     this.uvBrush = 14;
-    this.frontOnly = true;
-    this.mirror = true;
-    this.showAll = false;
-    this.preset = { neck: 'V-neck', depth: 0.12, width: 0.075, back: false, crop: 0.0, tilt: 0, cropBelow: true, sleeve: 0.5, leg: 0.5, slitSide: 'left', slitH: 0.25, slitW: 0.04 };
+    this.neck = { width: 0.075 };
+    this.tilt = 0;
+    this.page = 0;
+    this.opt = { motif: 'flower', motifSize: 0.05, rot: 0, border: 'running', borderSize: 0.012, trimW: 0.015, trimSource: null, pocket: 'square', pocketSize: 0.12, buttonSize: 0.018, buttonId: null };
   }
 
   get g() { return this.ws.garment; }
+  get st() { return this.ws.game.state; }
+  get locked() { const g = this.g; return !!g && g.pieces.some(p => p.status !== 'pending'); }
+  get decorating() { return !!this.g && this.g.sewn; }
 
-  enter() {
-    const ws = this.ws;
-    ws.customer.anim.play('pose');
-    this.overlay = h('canvas', { style: { position: 'fixed', inset: '0', pointerEvents: 'none', zIndex: 5 } });
-    this.overlay.width = innerWidth; this.overlay.height = innerHeight;
-    document.body.appendChild(this.overlay);
-    this._onDown = e => this.pointerDown(e);
-    this._onMove = e => this.pointerMove(e);
-    this._onUp = e => this.pointerUp(e);
-    const c = ws.engine.canvas;
-    c.addEventListener('pointerdown', this._onDown);
-    window.addEventListener('pointermove', this._onMove);
-    window.addEventListener('pointerup', this._onUp);
-    this._key = e => {
-      if (e.target.tagName === 'INPUT') return;
-      if (e.ctrlKey && e.key === 'z') { this.g && this.g.doUndo(); }
-      if (e.ctrlKey && e.key === 'y') { this.g && this.g.doRedo(); }
-    };
-    window.addEventListener('keydown', this._key);
-    this.planeHelper = new THREE.Mesh(new THREE.PlaneGeometry(1.4, 1.4), new THREE.MeshBasicMaterial({ color: 0xff5566, transparent: true, opacity: 0.18, side: THREE.DoubleSide, depthWrite: false }));
-    this.planeHelper.visible = false;
-    ws.engine.scene.add(this.planeHelper);
-    this.render();
+  // ------------------------------------------------------------------ 3D props: pattern board + handles
+  build() {
+    const ws = this.ws, lib = ws.game.shop.lib;
+    const board = new THREE.Group();
+    const backing = new THREE.Mesh(new THREE.BoxGeometry(0.78, 1.18, 0.03), new THREE.MeshPhysicalMaterial({ color: 0xb08a60, roughness: 0.95 }));
+    const frame = new THREE.Mesh(new THREE.BoxGeometry(0.84, 1.24, 0.02), lib.M_WoodDark);
+    frame.position.z = -0.02;
+    const leg = new THREE.Mesh(new THREE.BoxGeometry(0.05, 0.8, 0.05), lib.M_WoodDark);
+    leg.position.set(0, -0.98, -0.05);
+    const foot = new THREE.Mesh(new THREE.BoxGeometry(0.5, 0.04, 0.3), lib.M_WoodDark);
+    foot.position.set(0, -1.37, -0.05);
+    board.add(backing, frame, leg, foot);
+    const title = new THREE.Mesh(new THREE.PlaneGeometry(0.5, 0.08), new THREE.MeshBasicMaterial({ map: textTex('Patterns', 512, 80, 'bold 52px Georgia', '#3b2414'), transparent: true }));
+    title.position.set(0, 0.54, 0.017);
+    board.add(title);
+    board.position.set(1.32, 1.39, -5.95);
+    board.rotation.y = -0.55;
+    board.traverse(o => { if (o.isMesh) { o.castShadow = true; o.receiveShadow = true; } });
+    ws.props.add(board);
+    this.board = board;
+    this.cards = [];
+    for (let i = 0; i < 8; i++) {
+      const card = new THREE.Mesh(new THREE.PlaneGeometry(0.33, 0.235), new THREE.MeshStandardMaterial({ color: 0xffffff, roughness: 0.9, emissive: 0x000000 }));
+      card.position.set(-0.18 + (i % 2) * 0.36, 0.36 - Math.floor(i / 2) * 0.255, 0.018);
+      card.rotation.z = (Math.random() - 0.5) * 0.05;
+      const pin = new THREE.Mesh(new THREE.SphereGeometry(0.01, 8, 6), new THREE.MeshStandardMaterial({ color: 0xc03030, roughness: 0.4 }));
+      pin.position.set(0, 0.1, 0.006);
+      card.add(pin);
+      board.add(card);
+      this.cards.push(card);
+      ws.ia.add(card, {
+        scope: 'workroom', enabled: () => ws.station === 'dais' && !!card.userData.item,
+        label: () => card.userData.item?.label, sub: () => this.locked ? 'Pieces are already cut — this design is fixed' : card.userData.item?.sub,
+        onClick: () => !this.locked && card.userData.item && card.userData.item.pick(),
+        onWheel: e => this.flipPage(e.deltaY > 0 ? 1 : -1),
+      });
+    }
+    // page tabs
+    this.tabs = [-1, 1].map(d => {
+      const t = new THREE.Mesh(new THREE.PlaneGeometry(0.1, 0.06), new THREE.MeshStandardMaterial({ map: textTex(d < 0 ? '◀' : '▶', 128, 80, 'bold 60px sans-serif', '#3b2414', '#f3e6cc'), roughness: 0.9 }));
+      t.position.set(d * 0.3, -0.54, 0.018);
+      board.add(t);
+      ws.ia.add(t, { scope: 'workroom', label: d < 0 ? 'Previous patterns' : 'More patterns', enabled: () => ws.station === 'dais', onClick: () => this.flipPage(d) });
+      return t;
+    });
+    this.refreshBoard();
+    // morph handles
+    this.handles = [];
+    this.handleGroup = new THREE.Group();
+    ws.props.add(this.handleGroup);
+    this._hu = () => this.updateHandles();
+    ws.engine.updaters.add(this._hu);
   }
 
-  exit() {
-    const c = this.ws.engine.canvas;
-    c.removeEventListener('pointerdown', this._onDown);
-    window.removeEventListener('pointermove', this._onMove);
-    window.removeEventListener('pointerup', this._onUp);
-    window.removeEventListener('keydown', this._key);
-    this.overlay.remove();
-    this.planeHelper.removeFromParent();
-    this.setTool('orbit');
+  dispose() { this.ws.engine.updaters.delete(this._hu); }
+
+  boardItems() {
+    const ws = this.ws, want = ws.request.category;
+    const ok = c => c === want || (want === 'top' && c === 'outer') || (want === 'outer' && c === 'top') || (want === 'dress' && (c === 'top' || c === 'bottom'));
+    const items = [];
+    for (const d of this.st.designs.filter(d => ok(d.category))) {
+      const t = ws.game.templates.byId(d.templateId);
+      if (!t) continue;
+      items.push({ key: 'd' + d.id, label: d.name, sub: `Your design · based on ${t.displayName}`, template: t, design: d, pick: () => this.chooseDesign(d) });
+    }
+    for (const t of ws.game.templates.list.filter(t => ok(t.category))) items.push({ key: 't' + t.id, label: t.displayName || t.name, sub: `${CATEGORY_LABEL[t.category] || t.category} · ${t.source === 'builtin' ? 'VRoid base' : 'imported'} · click to try it on`, template: t, pick: () => this.chooseTemplate(t) });
+    // everything else at the back of the board
+    for (const t of ws.game.templates.list.filter(t => !ok(t.category))) items.push({ key: 't' + t.id, label: t.displayName || t.name, sub: `${CATEGORY_LABEL[t.category] || t.category} (not what was asked for)`, template: t, pick: () => this.chooseTemplate(t), off: true });
+    return items;
   }
 
-  // ------------------------------------------------------------------ UI
-  render() {
-    const ws = this.ws;
-    ws.left.innerHTML = ''; ws.right.innerHTML = '';
-    ws.right.classList.remove('narrow');
-    const left = h('div', { class: 'panel scroll', style: { flex: 1 } });
-    left.appendChild(this.templateList());
-    if (this.g) {
-      left.appendChild(h('hr'));
-      left.appendChild(this.toolPanel());
-      left.appendChild(h('hr'));
-      left.appendChild(this.presetPanel());
-      left.appendChild(h('hr'));
-      left.appendChild(this.morphPanel());
-    }
-    ws.left.appendChild(left);
-    if (this.g) {
-      ws.right.appendChild(this.uvPanel());
-      const cov = this.g.coverage();
-      ws.right.appendChild(h('div', { class: 'panel' },
-        h('div', { class: 'row' },
-          h('div', { class: 'grow' }, h('b', {}, this.g.template.displayName || this.g.template.name), h('div', { class: 'muted' }, `Visible surface ≈ ${(cov.visible).toFixed(2)} m² of ${(cov.full).toFixed(2)} m²`)),
-          h('button', { class: 'primary', onclick: () => this.finish() }, 'Finish design →'))));
-    } else {
-      ws.right.classList.add('narrow');
-      ws.right.appendChild(h('div', { class: 'panel' }, h('h3', {}, 'Pick a base'), h('p', { class: 'muted' }, 'Choose a template on the left. It appears as a hologram on your customer, ready to be shaped and masked.')));
-    }
+  flipPage(d) {
+    const n = Math.max(1, Math.ceil(this.boardItems().length / 8));
+    this.page = (this.page + d + n) % n;
+    this.refreshBoard();
   }
 
-  templateList() {
-    const ws = this.ws, req = ws.request;
-    const want = req.category;
-    const lib = ws.game.templates.list;
-    const designs = ws.game.state.designs;
-    const ok = t => this.showAll || t.category === want || (want === 'top' && t.category === 'outer') || (want === 'outer' && t.category === 'top');
-    const card = (label, sub, cat, onclick, sel, extra) => h('div', { class: 'card' + (sel ? ' selected' : ''), style: { cursor: 'pointer' }, onclick },
-      h('div', { class: 'row' }, h('b', { class: 'grow' }, label), h('span', { class: 'tag' }, CATEGORY_LABEL[cat] || cat), extra), sub ? h('div', { class: 'muted' }, sub) : null);
-    const cur = this.g && this.g.template;
-    const list = h('div', { class: 'col' });
-    const mine = designs.filter(d => ok({ category: d.category }));
-    if (mine.length) {
-      list.appendChild(h('h4', {}, 'My designs'));
-      for (const d of mine) list.appendChild(card(d.name, 'based on ' + (ws.game.templates.byId(d.templateId)?.displayName || '?'), d.category, () => this.chooseDesign(d), this.g && this.g.designId === d.id,
-        h('button', { class: 'small danger', title: 'Delete design', onclick: async e => { e.stopPropagation(); if (await confirmBox('Delete design', `Delete "${d.name}"?`, 'Delete')) { designs.splice(designs.indexOf(d), 1); this.render(); } } }, '✕')));
-    }
-    list.appendChild(h('h4', {}, 'Templates'));
-    for (const t of lib.filter(ok)) list.appendChild(card(t.displayName || t.name, t.source === 'builtin' ? 'VRoid base' : 'imported', t.category, () => this.chooseTemplate(t), cur === t && !this.g.designId));
-    return h('div', {},
-      h('div', { class: 'row' }, h('h3', { class: 'grow' }, '1 · Design'), h('label', {}, h('input', { type: 'checkbox', checked: this.showAll, onchange: e => { this.showAll = e.target.checked; this.render(); } }), ' show all types')),
-      h('div', { class: 'muted' }, `Request: ${CATEGORY_LABEL[want]}. Templates can be imported from the main menu or here.`),
-      h('div', { class: 'row', style: { margin: '6px 0' } }, h('button', { class: 'small', onclick: () => ws.game.importTemplatesFlow().then(() => this.render()) }, '+ Import template (.vrm)'), h('button', { class: 'small', onclick: () => ws.game.importShapeKeysFlow().then(() => this.render()) }, '+ Shape keys (.json)')),
-      list);
+  refreshBoard() {
+    const items = this.boardItems();
+    const n = Math.max(1, Math.ceil(items.length / 8));
+    this.page = Math.min(this.page, n - 1);
+    const cur = this.g;
+    this.cards.forEach((card, i) => {
+      const it = items[this.page * 8 + i];
+      card.userData.item = it || null;
+      card.visible = !!it;
+      if (!it) return;
+      const sel = cur && (it.design ? cur.designId === it.design.id : (cur.template === it.template && !cur.designId));
+      const key = it.key + (sel ? ':sel' : '');
+      if (card.userData.key === key) return;
+      card.userData.key = key;
+      if (card.material.map) card.material.map.dispose();
+      card.material.map = cardTexture(this.ws, it, sel);
+      card.material.needsUpdate = true;
+    });
+    for (const t of this.tabs) t.visible = n > 1;
   }
 
   async chooseTemplate(t, keep) {
     const ws = this.ws;
-    if (this.g && this.g.undo.length && !keep && !(await confirmBox('Switch template', 'Discard the current design?', 'Switch'))) return;
+    if (this.g && this.g.undo.length && !keep && !(await confirmBox('Take down this pattern?', 'Your changes to the current design will be lost.', 'Switch'))) return;
     if (this.g) this.g.dispose();
     ws.garment = new Garment(t, ws.customer);
-    ws.garment.onMaskChange = () => this.drawUV();
+    ws.garment.onMaskChange = () => { this.drawUV(); this.dirty(); };
     ws.spend(1);
-    this.render();
+    this.refreshBoard();
+    this.buildHandles();
+    this.renderDrawer();
+    ws.drawDock();
+    this.setTool('hand');
+    toast(`${t.displayName || t.name}: the hologram shows on ${ws.customer.name.split(' ')[0]}. Drag the handles, cut with the tools below.`);
   }
 
   async chooseDesign(d) {
@@ -136,83 +173,239 @@ export class DesignStep {
     for (const [k, v] of Object.entries(d.morphs || {})) g.setMorph(k, v);
     await g.loadMaskFromDataURL(d.mask);
     g.undo.length = 0;
-    this.render();
+    this.refreshBoard();
+    this.renderDrawer();
   }
 
-  toolPanel() {
-    const tb = (id, label, title) => h('button', { class: 'small' + (this.tool === id ? ' active' : ''), title, onclick: () => { this.setTool(this.tool === id ? 'orbit' : id); this.render(); } }, label);
-    return h('div', { class: 'col tools' },
-      h('h4', {}, 'Mask tools'),
-      h('div', { class: 'muted' }, 'Left-drag on the hologram to edit, right-drag to orbit. Ctrl+Z / Ctrl+Y undo / redo.'),
-      h('div', { class: 'row' }, tb('orbit', '🖐 Orbit'), tb('brushCut', '✂ Brush cut'), tb('brushRestore', '✚ Brush restore'), tb('lassoCut', '⬠ Lasso cut'), tb('lassoRestore', '⬠ Lasso restore')),
-      sliderRow('Brush size (cm)', { min: 0.5, max: 15, step: 0.5, value: this.brush * 100, onInput: v => { this.brush = v / 100; } }),
-      h('div', { class: 'row' },
-        h('label', {}, h('input', { type: 'checkbox', checked: this.mirror, onchange: e => { this.mirror = e.target.checked; } }), ' mirror left/right'),
-        h('label', {}, h('input', { type: 'checkbox', checked: this.frontOnly, onchange: e => { this.frontOnly = e.target.checked; } }), ' lasso: front layer only')),
-      h('div', { class: 'row' },
-        h('button', { class: 'small', onclick: () => this.g.doUndo() }, '↶ Undo'), h('button', { class: 'small', onclick: () => this.g.doRedo() }, '↷ Redo'),
-        h('button', { class: 'small', onclick: () => this.g.resetMask() }, 'Reset mask'),
-        h('label', {}, h('input', { type: 'checkbox', checked: true, onchange: e => { this.g.holoMat.uniforms.uShowCut.value = e.target.checked ? 1 : 0; } }), ' show cut parts')));
+  // edits after tracing a pattern (but before cutting) mean the pattern must be traced again
+  dirty() { const g = this.g; if (g && g.pieces.length && !this.locked) { g.pieces = []; g.cutLines = []; this.ws.drawDock(); } }
+
+  // ------------------------------------------------------------------ enter / exit
+  enter() {
+    const ws = this.ws, eng = ws.engine;
+    ws.customer.anim.play('pose');
+    const dais = ws.game.shop.pt('Dais_Center');
+    eng.controls.target.set(dais.x, 1.0, dais.z);
+    eng.controls.enabled = true;
+    eng.controls.minDistance = 0.6; eng.controls.maxDistance = 4.5;
+    eng.controls.maxPolarAngle = Math.PI * 0.62;
+    this.overlay = h('canvas', { class: 'overlay2d' });
+    this.overlay.width = innerWidth; this.overlay.height = innerHeight;
+    document.body.appendChild(this.overlay);
+    this._onDown = e => this.pointerDown(e);
+    this._onMove = e => this.pointerMove(e);
+    this._onUp = e => this.pointerUp(e);
+    this._onWheel = e => this.wheel(e);
+    eng.canvas.addEventListener('pointerdown', this._onDown);
+    window.addEventListener('pointermove', this._onMove);
+    window.addEventListener('pointerup', this._onUp);
+    eng.canvas.addEventListener('wheel', this._onWheel, { passive: false });
+    this._key = e => {
+      if (e.target.tagName === 'INPUT') return;
+      if (e.ctrlKey && e.key === 'z') { this.g && !this.locked && this.g.doUndo(); }
+      if (e.ctrlKey && e.key === 'y') { this.g && !this.locked && this.g.doRedo(); }
+    };
+    window.addEventListener('keydown', this._key);
+    this.planeHelper = new THREE.Mesh(new THREE.RingGeometry(0.02, 0.6, 48), new THREE.MeshBasicMaterial({ color: 0xff5566, transparent: true, opacity: 0.22, side: THREE.DoubleSide, depthWrite: false }));
+    this.planeHelper.visible = false;
+    eng.scene.add(this.planeHelper);
+    this.refreshBoard();
+    this.buildHandles();
+    this.renderBelt();
+    this.renderDrawer();
+    this.setTool('hand');
+    if (!this.g) ws.hint('Take a pattern from the board beside the dais to start.');
   }
 
-  presetPanel() {
-    const P = this.preset;
-    const sel = (opts, val, on) => h('select', { onchange: e => on(e.target.value) }, opts.map(o => h('option', { value: o, selected: o === val }, o)));
-    const cat = this.g.template.category;
-    const hasArms = this.g.template.morphs.some(m => m.name === 'Sleeve length');
-    const hasLegs = cat === 'bottom' || cat === 'dress';
-    return h('div', { class: 'col' },
-      h('h4', {}, 'Shape cuts'),
-      h('div', { class: 'card col' },
-        h('div', { class: 'row' }, h('b', {}, 'Neckline'), sel(NECKLINES, P.neck, v => { P.neck = v; }), h('label', {}, h('input', { type: 'checkbox', checked: P.back, onchange: e => { P.back = e.target.checked; } }), ' on the back')),
-        sliderRow('Depth (cm)', { min: 2, max: 45, step: 1, value: P.depth * 100, onInput: v => { P.depth = v / 100; } }),
-        sliderRow('Width (cm)', { min: 3, max: 25, step: 0.5, value: P.width * 100, onInput: v => { P.width = v / 100; } }),
-        h('button', { class: 'small', onclick: () => this.applyNeckline() }, 'Cut neckline')),
-      h('div', { class: 'card col' },
-        h('div', { class: 'row' }, h('b', {}, 'Crop / hem line'), h('label', {}, h('input', { type: 'checkbox', checked: P.cropBelow, onchange: e => { P.cropBelow = e.target.checked; this.previewCrop(); } }), ' remove below')),
-        sliderRow('Height (cm from hips)', { min: -110, max: 60, step: 1, value: P.crop * 100, onInput: v => { P.crop = v / 100; this.previewCrop(); } }),
-        sliderRow('Tilt (°)', { min: -45, max: 45, step: 1, value: P.tilt, onInput: v => { P.tilt = v; this.previewCrop(); } }),
-        h('div', { class: 'row' }, h('button', { class: 'small', onclick: () => this.previewCrop(true) }, 'Show line'), h('button', { class: 'small', onclick: () => this.applyCrop() }, 'Cut along line'))),
-      hasArms ? h('div', { class: 'card col' }, h('b', {}, 'Sleeves'),
-        sliderRow('Length (% of arm)', { min: 0, max: 100, step: 1, value: P.sleeve * 100, onInput: v => { P.sleeve = v / 100; } }),
-        h('div', { class: 'row' }, h('button', { class: 'small', onclick: () => this.applyLimb('arm', 'both') }, 'Shorten both'), h('button', { class: 'small', onclick: () => this.applyLimb('arm', 'L') }, 'Left only'), h('button', { class: 'small', onclick: () => this.applyLimb('arm', 'R') }, 'Right only'))) : null,
-      hasLegs ? h('div', { class: 'card col' }, h('b', {}, 'Legs (pants)'),
-        sliderRow('Length (% of leg)', { min: 0, max: 100, step: 1, value: P.leg * 100, onInput: v => { P.leg = v / 100; } }),
-        h('div', { class: 'row' }, h('button', { class: 'small', onclick: () => this.applyLimb('leg', 'both') }, 'Shorten both'), h('button', { class: 'small', onclick: () => this.applyLimb('leg', 'L') }, 'Left'), h('button', { class: 'small', onclick: () => this.applyLimb('leg', 'R') }, 'Right'))) : null,
-      h('div', { class: 'card col' },
-        h('div', { class: 'row' }, h('b', {}, 'Slit'), sel(['left', 'right', 'front', 'back', 'front-left', 'front-right'], P.slitSide, v => { P.slitSide = v; })),
-        sliderRow('Height (cm)', { min: 3, max: 90, step: 1, value: P.slitH * 100, onInput: v => { P.slitH = v / 100; } }),
-        sliderRow('Opening (cm)', { min: 0.5, max: 20, step: 0.5, value: P.slitW * 100, onInput: v => { P.slitW = v / 100; } }),
-        h('button', { class: 'small', onclick: () => this.applySlit() }, 'Cut slit')));
+  escape() { if (this.tool !== 'hand') { this.setTool('hand'); return true; } return false; }
+
+  exit() {
+    const eng = this.ws.engine;
+    eng.canvas.removeEventListener('pointerdown', this._onDown);
+    window.removeEventListener('pointermove', this._onMove);
+    window.removeEventListener('pointerup', this._onUp);
+    eng.canvas.removeEventListener('wheel', this._onWheel);
+    window.removeEventListener('keydown', this._key);
+    this.overlay.remove();
+    this.planeHelper.removeFromParent();
+    this.tray?.remove(); this.tray = null;
+    this.setTool('hand');
+    for (const hd of this.handles) hd.visible = false;
+    eng.controls.enabled = false;
   }
 
-  morphPanel() {
+  // ------------------------------------------------------------------ tool belt
+  renderBelt() {
+    const ws = this.ws, belt = ws.belt;
+    belt.innerHTML = '';
+    const tools = this.decorating ? DECO_TOOLS : DESIGN_TOOLS;
+    if (!this.g) { belt.style.display = 'none'; return; }
+    belt.style.display = '';
+    if (this.locked && !this.decorating) {
+      belt.appendChild(h('div', { class: 'belt-note' }, 'The pieces are being cut — the design is fixed. Sew them at the machine, then decorate here.'));
+      return;
+    }
+    for (const t of tools) belt.appendChild(h('button', { class: 'tool' + (this.tool === t.id ? ' held' : ''), title: `${t.label} — ${t.tip}`, onclick: () => this.setTool(this.tool === t.id && t.id !== 'hand' ? 'hand' : t.id) },
+      h('span', { class: 'ico' }, t.icon), h('span', { class: 'lbl' }, t.label)));
+    belt.appendChild(h('span', { class: 'belt-gap' }));
+    if (!this.decorating) {
+      belt.appendChild(h('button', { class: 'tool', title: 'Undo (Ctrl+Z)', onclick: () => this.g.doUndo() }, h('span', { class: 'ico' }, '↶'), h('span', { class: 'lbl' }, 'Undo')));
+      belt.appendChild(h('button', { class: 'tool', title: 'Redo (Ctrl+Y)', onclick: () => this.g.doRedo() }, h('span', { class: 'ico' }, '↷'), h('span', { class: 'lbl' }, 'Redo')));
+    } else {
+      belt.appendChild(h('button', { class: 'tool', title: 'Unpick the last decoration', disabled: !this.g.decals.length, onclick: () => { this.g.decals.pop(); ws.busy('Unpicking…', () => { this.g.refreshMaterial(); this.renderBelt(); }); } }, h('span', { class: 'ico' }, '⌫'), h('span', { class: 'lbl' }, 'Unpick')));
+    }
+    belt.appendChild(h('button', { class: 'tool' + (ws.drawer.classList.contains('open') ? ' held' : ''), title: 'Tape measure & pattern paper: exact numbers', onclick: () => { ws.drawer.classList.toggle('open'); this.renderDrawer(); this.renderBelt(); } }, h('span', { class: 'ico' }, '📐'), h('span', { class: 'lbl' }, 'Measure')));
+  }
+
+  setTool(t) {
+    this.tool = t;
+    const ws = this.ws, oc = ws.engine.controls;
+    const paint = t !== 'hand';
+    oc.mouseButtons.LEFT = paint ? -1 : THREE.MOUSE.ROTATE;
+    oc.mouseButtons.RIGHT = THREE.MOUSE.ROTATE;
+    const cursors = { chalk: 'crosshair', needle: 'crosshair', scissors: 'crosshair', hem: 'row-resize', snip: 'crosshair', motif: 'copy', border: 'crosshair', trim: 'crosshair', pocket: 'copy', button: 'copy', stencil: 'grab' };
+    ws.ia.toolCursor = cursors[t] || '';
+    ws.engine.canvas.style.cursor = ws.ia.toolCursor;
+    if (this.planeHelper) this.planeHelper.visible = false;
+    this.tray?.remove(); this.tray = null;
+    if (t === 'stencil') this.openStencilTray();
+    if (this.decorating && ['motif', 'border', 'trim', 'pocket', 'button'].includes(t)) this.openDecoTray(t);
+    const all = [...DESIGN_TOOLS, ...DECO_TOOLS];
+    ws.hint(this.g ? (all.find(x => x.id === t)?.tip || '') : 'Take a pattern from the board beside the dais to start.');
+    if (ws.belt.isConnected) this.renderBelt();
+    this.drawOverlay();
+  }
+
+  // ------------------------------------------------------------------ morph handles
+  buildHandles() {
+    for (const hd of this.handles) { this.ws.ia.remove(hd); hd.removeFromParent(); }
+    this.handles = [];
     const g = this.g;
-    const rows = g.template.morphs.map(m => sliderRow(m.name + (m.imported ? ' ★' : ''), {
-      min: -1, max: 2, step: 0.01, value: g.morphs[m.name] || 0, unbounded: true, fmt: v => Math.round(v * 100) / 100,
-      onInput: v => { g.setMorph(m.name, v); },
-    }));
-    return h('div', { class: 'col' },
-      h('h4', {}, 'Shape keys'),
-      h('div', { class: 'muted' }, 'Drag the sliders or type any number (beyond −1…2 for extreme shapes). ★ = imported VRoid shape key.'),
-      ...rows,
-      h('button', { class: 'small', onclick: () => { for (const m of g.template.morphs) g.setMorph(m.name, m.def || 0); this.render(); } }, 'Reset shape keys'));
+    if (!g) return;
+    const geo = new THREE.SphereGeometry(0.016, 14, 10);
+    for (const m of g.template.morphs) {
+      // the vertex this shape key moves the most is where its handle sits
+      let best = -1, bestD = 1e-5;
+      const d = m.deltas;
+      for (let i = 0; i < g.template.count; i++) { const l = d[i * 3] ** 2 + d[i * 3 + 1] ** 2 + d[i * 3 + 2] ** 2; if (l > bestD) { bestD = l; best = i; } }
+      if (best < 0) continue;
+      const mat = new THREE.MeshBasicMaterial({ color: m.imported ? 0xffd27a : 0x7df3ff, depthTest: false, transparent: true, opacity: 0.95 });
+      const hd = new THREE.Mesh(geo, mat);
+      hd.renderOrder = 20;
+      const ring = new THREE.Mesh(new THREE.RingGeometry(0.02, 0.026, 24), new THREE.MeshBasicMaterial({ color: 0xffffff, depthTest: false, transparent: true, opacity: 0.7, side: THREE.DoubleSide }));
+      ring.renderOrder = 21;
+      hd.add(ring);
+      hd.userData = { morph: m.name, vi: best };
+      this.handleGroup.add(hd);
+      this.handles.push(hd);
+      let drag = null;
+      this.ws.ia.add(hd, {
+        scope: 'workroom', glow: false, cursor: 'grab',
+        enabled: () => this.ws.station === 'dais' && this.tool === 'hand' && !this.locked && !this.decorating,
+        label: () => `${m.name}${m.imported ? ' ★' : ''}`, sub: () => `${(g.morphs[m.name] || 0).toFixed(2)} · drag to shape (Shift: fine)`,
+        onDown: (hit, e) => { g.pushUndo(); drag = { x: e.clientX, y: e.clientY, v0: g.morphs[m.name] || 0, dir: this.handleScreenDir(hd) }; this.ws.engine.controls.enabled = false; },
+        onDrag: e => {
+          if (!drag) return;
+          const dx = e.clientX - drag.x, dy = e.clientY - drag.y;
+          const { sx, sy, len } = drag.dir;
+          let dv = len > 4 ? (dx * sx + dy * sy) / (len * len) * 0.25 : -dy / 220;
+          if (e.shiftKey) dv *= 0.25;
+          g.setMorph(m.name, Math.round((drag.v0 + dv) * 100) / 100);
+          this.dirty();
+          this.ws.ia.refreshTip();
+          this.syncDrawerMorph(m.name);
+        },
+        onUp: () => { if (drag) { this.ws.spend(1); drag = null; } this.ws.engine.controls.enabled = this.ws.station === 'dais'; },
+      });
+    }
   }
 
-  // ------------------------------------------------------------------ UV editor
+  vertexWorld(vi, out) {
+    const mesh = this.g.mesh;
+    mesh.getVertexPosition(vi, out);
+    return mesh.localToWorld(out);
+  }
+
+  // screen direction (px) of +0.25 on a handle's shape key
+  handleScreenDir(hd) {
+    const g = this.g, name = hd.userData.morph, cam = this.ws.engine.camera;
+    const v0 = g.morphs[name] || 0;
+    const a = this.vertexWorld(hd.userData.vi, new THREE.Vector3()).project(cam);
+    g.setMorph(name, v0 + 0.25);
+    const b = this.vertexWorld(hd.userData.vi, new THREE.Vector3()).project(cam);
+    g.setMorph(name, v0);
+    const sx = (b.x - a.x) * innerWidth / 2, sy = -(b.y - a.y) * innerHeight / 2;
+    return { sx, sy, len: Math.hypot(sx, sy) };
+  }
+
+  updateHandles() {
+    const show = this.ws.station === 'dais' && this.g && this.tool === 'hand' && !this.locked && !this.decorating && this.ws.current === this;
+    const cam = this.ws.engine.camera;
+    for (const hd of this.handles) {
+      hd.visible = !!show;
+      if (!show) continue;
+      this.vertexWorld(hd.userData.vi, hd.position);
+      hd.children[0].lookAt(cam.position);
+      const d = hd.position.distanceTo(cam.position);
+      hd.scale.setScalar(Math.max(0.6, d / 2.2));
+    }
+  }
+
+  // ------------------------------------------------------------------ drawer: exact numbers + pattern paper (UV)
+  renderDrawer() {
+    const ws = this.ws, dr = ws.drawer;
+    dr.innerHTML = '';
+    if (!dr.classList.contains('open') || !this.g) return;
+    const g = this.g;
+    const head = h('div', { class: 'row' }, h('h3', { class: 'grow' }, '📐 Tape measure'), h('button', { class: 'small', onclick: () => { dr.classList.remove('open'); this.renderBelt(); } }, '✕'));
+    dr.appendChild(head);
+    if (this.decorating || this.locked) {
+      dr.appendChild(h('div', { class: 'muted' }, 'The design is fixed now. This shows the finished texture.'));
+      const c = h('canvas', { width: 1024, height: 1024, class: 'uvpaper' });
+      const ctx = c.getContext('2d');
+      ctx.fillStyle = '#26201a'; ctx.fillRect(0, 0, 1024, 1024);
+      if (g.maps) ctx.drawImage(g.maps.albedo, 0, 0, 1024, 1024);
+      dr.appendChild(c);
+      return;
+    }
+    this.morphRows = {};
+    const rows = g.template.morphs.map(m => {
+      const r = sliderRow(m.name + (m.imported ? ' ★' : ''), {
+        min: -1, max: 2, step: 0.01, value: g.morphs[m.name] || 0, unbounded: true, fmt: v => Math.round(v * 100) / 100,
+        onInput: v => { g.setMorph(m.name, v); this.dirty(); },
+      });
+      this.morphRows[m.name] = r;
+      return r;
+    });
+    dr.append(
+      h('div', { class: 'muted' }, 'Type any number for extreme shapes (beyond −1…2). ★ = imported VRoid shape key.'),
+      ...rows,
+      h('button', { class: 'small', onclick: () => { for (const m of g.template.morphs) g.setMorph(m.name, m.def || 0); this.dirty(); this.renderDrawer(); } }, 'Reset shape'),
+      h('hr'));
+    dr.appendChild(this.uvPanel());
+  }
+
+  syncDrawerMorph(name) {
+    const r = this.morphRows && this.morphRows[name];
+    if (!r || !r.isConnected) return;
+    const v = this.g.morphs[name] || 0;
+    for (const inp of r.querySelectorAll('input')) inp.value = Math.round(v * 100) / 100;
+  }
+
   uvPanel() {
     const box = h('div', { class: 'uvbox', style: { width: '100%', aspectRatio: '1 / 1' } });
     const c = h('canvas', { width: 1024, height: 1024 });
     box.appendChild(c);
     this.uvCanvas = c;
     this.uvView = this.uvView || { zoom: 1, ox: 0, oy: 0 };
-    const tb = (id, label) => h('button', { class: 'small' + (this.tool === id ? ' active' : ''), onclick: () => { this.setTool(this.tool === id ? 'orbit' : id); this.render(); } }, label);
-    const panel = h('div', { class: 'panel col' },
-      h('div', { class: 'row' }, h('b', { class: 'grow' }, 'UV layout'), tb('uvBrushCut', '✂ Paint cut'), tb('uvBrushRestore', '✚ Paint restore'), tb('uvLassoCut', '⬠ Lasso cut'), tb('uvLassoRestore', '⬠ Lasso restore'),
+    this.uvTool = this.uvTool || 'uvBrushCut';
+    const tb = (id, label) => h('button', { class: 'small' + (this.uvTool === id ? ' active' : ''), onclick: () => { this.uvTool = id; this.renderDrawer(); } }, label);
+    const panel = h('div', { class: 'col' },
+      h('div', { class: 'row' }, h('b', { class: 'grow' }, 'Pattern paper'), tb('uvBrushCut', '✂ Paint cut'), tb('uvBrushRestore', '✚ Restore'), tb('uvLassoCut', '⬠ Loop cut'), tb('uvLassoRestore', '⬠ Loop restore'),
         h('button', { class: 'small', title: 'Reset view', onclick: () => { this.uvView = { zoom: 1, ox: 0, oy: 0 }; this.drawUV(); } }, '⟲')),
-      sliderRow('UV brush (px)', { min: 2, max: 80, step: 1, value: this.uvBrush, onInput: v => { this.uvBrush = v; } }),
+      sliderRow('Brush (px)', { min: 2, max: 80, step: 1, value: this.uvBrush, onInput: v => { this.uvBrush = v; } }),
       box,
-      h('div', { class: 'muted' }, 'Wheel: zoom · right-drag: pan. Red = cut away. Outlines are UV islands; every visible island part becomes a pattern piece.'));
+      h('div', { class: 'muted' }, 'Wheel: zoom · right-drag: pan. Red = cut away. Outlines are UV islands; each visible island becomes a pattern piece.'));
     this.bindUV(c);
     requestAnimationFrame(() => this.drawUV());
     return panel;
@@ -224,7 +417,6 @@ export class DesignStep {
     const c = document.createElement('canvas'); c.width = c.height = MASK_RES;
     const ctx = c.getContext('2d');
     ctx.fillStyle = '#18242c'; ctx.fillRect(0, 0, MASK_RES, MASK_RES);
-    // island fill (tinted per island) so the layout reads clearly
     const map = islandMap(t);
     const id = ctx.getImageData(0, 0, MASK_RES, MASK_RES);
     for (let i = 0; i < map.length; i++) if (map[i]) { const hue = (map[i] * 0.618) % 1; id.data[i * 4] = 60 + 60 * Math.sin(hue * 6.28); id.data[i * 4 + 1] = 90 + 50 * Math.sin(hue * 6.28 + 2); id.data[i * 4 + 2] = 110 + 50 * Math.sin(hue * 6.28 + 4); }
@@ -254,7 +446,6 @@ export class DesignStep {
     ctx.fillStyle = '#0d151a'; ctx.fillRect(0, 0, c.width, c.height);
     ctx.setTransform(v.zoom, 0, 0, v.zoom, v.ox, v.oy);
     ctx.drawImage(this.uvBackground(), 0, 0);
-    // cut overlay
     if (!this._cutC) { this._cutC = document.createElement('canvas'); this._cutC.width = this._cutC.height = MASK_RES; }
     const cc = this._cutC.getContext('2d');
     const id = cc.createImageData(MASK_RES, MASK_RES);
@@ -290,8 +481,8 @@ export class DesignStep {
     c.addEventListener('pointerdown', e => {
       c.setPointerCapture(e.pointerId);
       const [ux, uy, sx, sy] = toUV(e);
-      if (e.button === 2 || this.tool === 'orbit' || !this.tool.startsWith('uv')) { drag = { pan: true, sx, sy, ox: this.uvView.ox, oy: this.uvView.oy }; return; }
-      if (this.tool.startsWith('uvBrush')) { this.g.pushUndo(); drag = { brush: true }; this.uvPaint(ux, uy); }
+      if (e.button !== 0) { drag = { pan: true, sx, sy, ox: this.uvView.ox, oy: this.uvView.oy }; return; }
+      if (this.uvTool.startsWith('uvBrush')) { this.g.pushUndo(); drag = { brush: true }; this.uvPaint(ux, uy); }
       else { this.uvLasso = [[ux, uy]]; drag = { lasso: true }; }
     });
     c.addEventListener('pointermove', e => {
@@ -309,7 +500,7 @@ export class DesignStep {
         const d = t.getImageData(0, 0, MASK_RES, MASK_RES).data;
         const cov = new Uint8Array(MASK_RES * MASK_RES);
         for (let i = 0; i < cov.length; i++) cov[i] = d[i * 4 + 3];
-        this.g.applyCoverage(cov, this.tool === 'uvLassoCut' ? 'cut' : 'restore');
+        this.g.applyCoverage(cov, this.uvTool === 'uvLassoCut' ? 'cut' : 'restore');
         this.ws.spend(1);
       }
       if (drag && drag.brush) this.ws.spend(1);
@@ -318,61 +509,96 @@ export class DesignStep {
   }
 
   uvPaint(x, y) {
-    const r = this.uvBrush, m = this.g.mask, val = this.tool === 'uvBrushCut' ? 0 : 1;
+    const r = this.uvBrush, m = this.g.mask, val = this.uvTool === 'uvBrushCut' ? 0 : 1;
     for (let yy = Math.max(0, Math.floor(y - r)); yy <= Math.min(MASK_RES - 1, y + r); yy++)
       for (let xx = Math.max(0, Math.floor(x - r)); xx <= Math.min(MASK_RES - 1, x + r); xx++)
         if ((xx - x) ** 2 + (yy - y) ** 2 <= r * r) m[yy * MASK_RES + xx] = val;
     this.g.syncMask();
   }
 
-  // ------------------------------------------------------------------ 3D tools
-  setTool(t) {
-    this.tool = t;
-    const oc = this.ws.engine.controls;
-    const paint = ['brushCut', 'brushRestore', 'lassoCut', 'lassoRestore'].includes(t);
-    oc.mouseButtons.LEFT = paint ? -1 : THREE.MOUSE.ROTATE;
-    oc.mouseButtons.RIGHT = paint ? THREE.MOUSE.ROTATE : THREE.MOUSE.PAN;
-    this.ws.engine.canvas.style.cursor = paint ? 'crosshair' : '';
-  }
-
+  // ------------------------------------------------------------------ pointer on the body
   pointerDown(e) {
-    if (!this.g || e.button !== 0) return;
-    if (this.tool === 'brushCut' || this.tool === 'brushRestore') {
-      this.stroke = { last: 0 };
-      this.g.pushUndo();
-      this.brushAt(e, true);
-    } else if (this.tool === 'lassoCut' || this.tool === 'lassoRestore') {
-      this.lasso = [[e.clientX, e.clientY]];
+    if (!this.g || e.button !== 0 || this.tool === 'hand') return;
+    if (this.decorating) { this.decoClick(e); return; }
+    if (this.locked) return;
+    switch (this.tool) {
+      case 'chalk': case 'needle':
+        this.stroke = { last: 0 }; this.g.pushUndo(); this.brushAt(e, true); break;
+      case 'scissors':
+        this.lasso = [[e.clientX, e.clientY]]; this.lassoThrough = e.shiftKey; break;
+      case 'hem': this.hemCut(e); break;
+      case 'snip': this.snip(e); break;
     }
   }
 
   pointerMove(e) {
+    this.mouse = e;
     if (this.stroke) this.brushAt(e);
-    if (this.lasso) { this.lasso.push([e.clientX, e.clientY]); this.drawOverlay(); }
+    if (this.lasso) { this.lasso.push([e.clientX, e.clientY]); }
+    if (this.stencilDrag) this.stencilMove(e);
+    if (this.tool === 'hem' && this.g && !this.locked) this.hemPreview(e);
+    if (e.target === this.ws.engine.canvas || this.stencilDrag) this.drawOverlay();
   }
 
-  pointerUp() {
+  pointerUp(e) {
     if (this.stroke) { this.stroke = null; this.ws.spend(1); }
+    if (this.stencilDrag) this.stencilDrop(e);
     if (this.lasso) {
       const pts = this.lasso; this.lasso = null; this.drawOverlay();
       if (pts.length < 3) return;
       const cam = this.ws.engine.camera;
       const lc = document.createElement('canvas'); lc.width = lc.height = 1024;
       const ctx = lc.getContext('2d'); ctx.fillStyle = '#fff';
-      ctx.beginPath(); pts.forEach(([x, y], i) => { const px = x / innerWidth * 1024, py = y / innerHeight * 1024; i ? ctx.lineTo(px, py) : ctx.moveTo(px, py); }); ctx.closePath(); ctx.fill();
-      this.bakeLasso(lc, cam, this.tool === 'lassoCut' ? 'cut' : 'restore', this.frontOnly);
+      const r = this.ws.engine.canvas.getBoundingClientRect();
+      ctx.beginPath(); pts.forEach(([x, y], i) => { const px = (x - r.left) / r.width * 1024, py = (y - r.top) / r.height * 1024; i ? ctx.lineTo(px, py) : ctx.moveTo(px, py); }); ctx.closePath(); ctx.fill();
+      this.bakeLasso(lc, cam, 'cut', !this.lassoThrough);
+      snipSound();
       this.ws.spend(1);
     }
   }
 
+  wheel(e) {
+    if (!this.g) return;
+    const k = e.deltaY < 0 ? 1.12 : 1 / 1.12;
+    if (this.stencilDrag) { e.preventDefault(); this.neck.width = clamp(this.neck.width * k, 0.025, 0.25); this.drawOverlay(); return; }
+    if (this.tool === 'chalk' || this.tool === 'needle') { e.preventDefault(); this.brush = clamp(this.brush * k, 0.005, 0.15); this.drawOverlay(); return; }
+    if (this.tool === 'hem') { e.preventDefault(); this.tilt = clamp(this.tilt + (e.deltaY < 0 ? 3 : -3), -45, 45); this.hemPreview(e); return; }
+    const o = this.opt;
+    if (this.tool === 'motif') { e.preventDefault(); o.motifSize = clamp(o.motifSize * k, 0.01, 0.3); this.drawOverlay(); }
+    if (this.tool === 'pocket') { e.preventDefault(); o.pocketSize = clamp(o.pocketSize * k, 0.04, 0.3); this.drawOverlay(); }
+    if (this.tool === 'button') { e.preventDefault(); o.buttonSize = clamp(o.buttonSize * k, 0.006, 0.05); this.drawOverlay(); }
+  }
+
   drawOverlay() {
-    const o = this.overlay, ctx = o.getContext('2d');
-    if (o.width !== innerWidth) { o.width = innerWidth; o.height = innerHeight; }
+    const o = this.overlay; if (!o) return;
+    const ctx = o.getContext('2d');
+    if (o.width !== innerWidth || o.height !== innerHeight) { o.width = innerWidth; o.height = innerHeight; }
     ctx.clearRect(0, 0, o.width, o.height);
-    if (!this.lasso) return;
-    ctx.strokeStyle = this.tool === 'lassoCut' ? '#ff5a6a' : '#7dffb0'; ctx.lineWidth = 2; ctx.setLineDash([8, 5]);
-    ctx.fillStyle = this.tool === 'lassoCut' ? 'rgba(255,80,100,0.12)' : 'rgba(120,255,170,0.12)';
-    ctx.beginPath(); this.lasso.forEach(([x, y], i) => (i ? ctx.lineTo(x, y) : ctx.moveTo(x, y))); ctx.closePath(); ctx.fill(); ctx.stroke();
+    if (this.lasso) {
+      ctx.strokeStyle = '#ff5a6a'; ctx.lineWidth = 2; ctx.setLineDash([8, 5]);
+      ctx.fillStyle = 'rgba(255,80,100,0.12)';
+      ctx.beginPath(); this.lasso.forEach(([x, y], i) => (i ? ctx.lineTo(x, y) : ctx.moveTo(x, y))); ctx.closePath(); ctx.fill(); ctx.stroke();
+      ctx.setLineDash([]);
+    }
+    if (this.stencilDrag && this.stencilDrag.screen) {
+      ctx.strokeStyle = '#ffffff'; ctx.lineWidth = 2.5; ctx.setLineDash([7, 5]); ctx.fillStyle = 'rgba(255,80,100,0.18)';
+      ctx.beginPath(); this.stencilDrag.screen.forEach(([x, y], i) => (i ? ctx.lineTo(x, y) : ctx.moveTo(x, y))); ctx.closePath(); ctx.fill(); ctx.stroke(); ctx.setLineDash([]);
+    }
+    // size ring under the cursor for sized tools
+    const e = this.mouse;
+    if (!e || !this.g || e.target !== this.ws.engine.canvas) return;
+    let sizeM = null;
+    if (this.tool === 'chalk' || this.tool === 'needle') sizeM = this.brush * 2;
+    else if (this.decorating && this.tool === 'motif') sizeM = this.opt.motifSize;
+    else if (this.decorating && this.tool === 'pocket') sizeM = this.opt.pocketSize;
+    else if (this.decorating && this.tool === 'button') sizeM = this.opt.buttonSize;
+    if (!sizeM) return;
+    const hit = this.ws.raycastGarment(e);
+    if (!hit) return;
+    const cam = this.ws.engine.camera;
+    const px = sizeM / (2 * hit.distance * Math.tan(THREE.MathUtils.degToRad(cam.fov / 2))) * innerHeight;
+    ctx.strokeStyle = this.tool === 'needle' ? '#7dffb0' : this.decorating ? '#ffe08a' : '#ff5a6a'; ctx.lineWidth = 2;
+    ctx.beginPath(); ctx.arc(e.clientX, e.clientY, Math.max(3, px / 2), 0, Math.PI * 2); ctx.stroke();
   }
 
   brushAt(e, force) {
@@ -381,10 +607,11 @@ export class DesignStep {
     this.stroke.last = now;
     const hit = this.ws.raycastGarment(e);
     if (!hit) return;
-    const op = this.tool === 'brushCut' ? 'cut' : 'restore';
+    const op = this.tool === 'chalk' ? 'cut' : 'restore';
     const baker = this.ws.baker;
     let cov = baker.bake(this.g.mesh, 'sphere', { center: hit.point, radius: this.brush, soft: 0.2 });
-    if (this.mirror) {
+    // chalk is mirrored left/right unless Alt is held
+    if (!e.altKey) {
       const root = this.ws.customer.root;
       const lp = root.worldToLocal(hit.point.clone()); lp.x = -lp.x;
       const mp = root.localToWorld(lp);
@@ -401,7 +628,7 @@ export class DesignStep {
     this.g.applyCoverage(cov, op, push);
   }
 
-  // ------------------------------------------------------------------ presets (body-relative)
+  // ------------------------------------------------------------------ body-relative helpers
   local(bone) {
     const n = this.ws.customer.avatar.vrm.humanoid.getRawBoneNode(bone);
     if (!n) return null;
@@ -420,7 +647,6 @@ export class DesignStep {
     return cam;
   }
 
-  // polygon given in root-local metres (x, y, z) -> lasso canvas for a view camera
   polyCanvas(cam, pts) {
     const root = this.ws.customer.root;
     const c = document.createElement('canvas'); c.width = c.height = 1024;
@@ -435,146 +661,372 @@ export class DesignStep {
     return c;
   }
 
-  applyNeckline() {
-    const P = this.preset;
-    const neck = this.local('neck'), chest = this.local('upperChest') || this.local('chest'), sh = this.local('leftUpperArm');
-    if (!neck) return;
-    const y0 = neck.y - 0.01, top = neck.y + 0.4, w = P.width, d = P.depth;
-    const sw = sh ? Math.abs(sh.x) + 0.05 : 0.2;
-    let poly, through = false;
-    const arc = (cx, cy, rx, ry, a0, a1, n = 16) => { const out = []; for (let i = 0; i <= n; i++) { const a = a0 + (a1 - a0) * i / n; out.push([cx + Math.cos(a) * rx, cy + Math.sin(a) * ry]); } return out; };
-    switch (P.neck) {
-      case 'Scoop': poly = [[-w, top], ...arc(0, y0, w, d, Math.PI, 2 * Math.PI).map(([x, y]) => [x, y]), [w, top]]; break;
-      case 'Square': poly = [[-w, top], [-w, y0 - d], [w, y0 - d], [w, top]]; break;
-      case 'Sweetheart': poly = [[-w, top], [-w, y0], [-w * 0.75, y0 - d * 0.9], [-w * 0.35, y0 - d], [0, y0 - d * 0.65], [w * 0.35, y0 - d], [w * 0.75, y0 - d * 0.9], [w, y0], [w, top]]; break;
-      case 'Boat': poly = [[-sw, top], [-sw, y0 + 0.01], [-w, y0 - d * 0.3], [w, y0 - d * 0.3], [sw, y0 + 0.01], [sw, top]]; break;
-      case 'Keyhole': poly = [[-0.04, top], [-0.04, y0], ...arc(0, y0 - d * 0.6, Math.max(0.015, w * 0.35), d * 0.4, Math.PI * 0.5, Math.PI * 2.5, 20), [0.04, y0], [0.04, top]]; break;
-      case 'Halter': {
-        through = true;
-        const cy = chest ? chest.y : neck.y - 0.15;
-        const L = [[-w * 0.6, top], [-w * 0.6, neck.y - 0.03], [-w * 1.2, cy - d * 0.5], [-sw - 0.3, cy - d * 0.5], [-sw - 0.3, top]];
-        this.g.pushUndo();
-        for (const view of ['front']) {
-          const cam = this.viewCam(view);
-          this.bakeLasso(this.polyCanvas(cam, L), cam, 'cut', false, false);
-          this.bakeLasso(this.polyCanvas(cam, L.map(([x, y]) => [-x, y])), cam, 'cut', false, false);
-        }
-        this.ws.spend(3);
-        return;
-      }
-      case 'Off-shoulder': {
-        through = true;
-        const cy = chest ? chest.y + 0.05 : neck.y - 0.1;
-        poly = [[-1.2, top], [-1.2, cy - d * 0.3], [1.2, cy - d * 0.3], [1.2, top]];
-        break;
-      }
-      default: poly = [[-w, top], [-w, y0], [0, y0 - d], [w, y0], [w, top]];
-    }
-    const view = P.back ? 'back' : 'front';
-    const cam = this.viewCam(view);
-    this.bakeLasso(this.polyCanvas(cam, poly), cam, 'cut', !through);
-    this.ws.spend(3);
-  }
-
-  cropPlane() {
-    const P = this.preset;
-    const hips = this.local('hips') || new THREE.Vector3(0, 0.9, 0);
+  // ------------------------------------------------------------------ hem line
+  hemPlane(localY, below) {
     const root = this.ws.customer.root;
-    const pLocal = new THREE.Vector3(0, hips.y + P.crop, 0);
-    const nLocal = new THREE.Vector3(0, P.cropBelow ? -1 : 1, 0).applyAxisAngle(new THREE.Vector3(1, 0, 0), THREE.MathUtils.degToRad(P.tilt));
-    const point = root.localToWorld(pLocal.clone());
-    const q = root.getWorldQuaternion(new THREE.Quaternion());
-    const normal = nLocal.clone().applyQuaternion(q);
+    const nLocal = new THREE.Vector3(0, below ? -1 : 1, 0).applyAxisAngle(new THREE.Vector3(1, 0, 0), THREE.MathUtils.degToRad(this.tilt));
+    const point = root.localToWorld(new THREE.Vector3(0, localY, 0));
+    const normal = nLocal.applyQuaternion(root.getWorldQuaternion(new THREE.Quaternion()));
     return { point, normal };
   }
 
-  previewCrop(force) {
-    if (!this.g) return;
-    const { point, normal } = this.cropPlane();
+  hemPreview(e) {
+    const hit = e && e.target === this.ws.engine.canvas ? this.ws.raycastGarment(e) : null;
+    if (!hit) { this.planeHelper.visible = false; return; }
+    const y = this.ws.customer.root.worldToLocal(hit.point.clone()).y;
+    const { point, normal } = this.hemPlane(y, true);
     this.planeHelper.position.copy(point);
     this.planeHelper.quaternion.setFromUnitVectors(new THREE.Vector3(0, 0, 1), normal);
     this.planeHelper.visible = true;
-    clearTimeout(this._phT);
-    this._phT = setTimeout(() => { this.planeHelper.visible = false; }, force ? 4000 : 2500);
+    this.hemY = y;
   }
 
-  applyCrop() {
-    const { point, normal } = this.cropPlane();
+  hemCut(e) {
+    const hit = this.ws.raycastGarment(e);
+    if (!hit) return;
+    const y = this.ws.customer.root.worldToLocal(hit.point.clone()).y;
+    const { point, normal } = this.hemPlane(y, !e.shiftKey);
     const cov = this.ws.baker.bake(this.g.mesh, 'plane', { point, normal });
     this.g.applyCoverage(cov, 'cut');
-    this.planeHelper.visible = false;
+    snipSound();
     this.ws.spend(3);
   }
 
-  applyLimb(kind, side) {
-    const g = this.g, t = g.template;
-    const sides = side === 'both' ? ['L', 'R'] : [side];
-    g.pushUndo();
-    for (const s of sides) {
-      const lr = s === 'L' ? 'left' : 'right';
-      const chain = kind === 'arm' ? [lr + 'UpperArm', lr + 'LowerArm', lr + 'Hand'] : [lr + 'UpperLeg', lr + 'LowerLeg', lr + 'Foot'];
-      const hum = this.ws.customer.avatar.vrm.humanoid;
-      const pts = chain.map(b => hum.getRawBoneNode(b).getWorldPosition(new THREE.Vector3()));
-      const L1 = pts[0].distanceTo(pts[1]), L2 = pts[1].distanceTo(pts[2]);
-      const frac = kind === 'arm' ? this.preset.sleeve : this.preset.leg;
-      let target = frac * (L1 + L2), point, dir;
-      if (target <= L1) { dir = pts[1].clone().sub(pts[0]).normalize(); point = pts[0].clone().addScaledVector(dir, target); }
-      else { dir = pts[2].clone().sub(pts[1]).normalize(); point = pts[1].clone().addScaledVector(dir, target - L1); }
-      if (kind === 'arm' && frac < 0.02) point.addScaledVector(dir, -0.02); // sleeveless: cut right at the shoulder
-      const re = kind === 'arm' ? new RegExp(`(_${s}_|${lr})(UpperArm|LowerArm|Hand|Thumb|Index|Middle|Ring|Little)`, 'i') : new RegExp(`(_${s}_|${lr})(UpperLeg|LowerLeg|Foot|Toe)`, 'i');
-      const sel = t.regionWeights(re);
-      const cov = this.ws.baker.bake(g.mesh, 'planeSel', { point, normal: dir, values: sel, threshold: 0.3 });
-      g.applyCoverage(cov, 'cut', false);
+  // ------------------------------------------------------------------ snip a sleeve / leg where clicked
+  snip(e) {
+    const hit = this.ws.raycastGarment(e);
+    if (!hit) return;
+    const hum = this.ws.customer.avatar.vrm.humanoid;
+    let best = null;
+    for (const side of ['left', 'right']) for (const kind of ['arm', 'leg']) {
+      const chain = kind === 'arm' ? [side + 'UpperArm', side + 'LowerArm', side + 'Hand'] : [side + 'UpperLeg', side + 'LowerLeg', side + 'Foot'];
+      const pts = chain.map(b => hum.getRawBoneNode(b)?.getWorldPosition(new THREE.Vector3()));
+      if (pts.some(p => !p)) continue;
+      for (let s = 0; s < 2; s++) {
+        const a = pts[s], b = pts[s + 1], ab = b.clone().sub(a);
+        const t = clamp(hit.point.clone().sub(a).dot(ab) / ab.lengthSq(), 0, 1);
+        const q = a.clone().addScaledVector(ab, t);
+        const d = q.distanceTo(hit.point);
+        if (!best || d < best.d) best = { d, side, kind, dir: ab.normalize(), point: q, t, seg: s };
+      }
     }
+    if (!best || best.d > 0.16 || (best.seg === 0 && best.t < 0.12 && best.kind === 'leg')) { toast('Snip works on sleeves and trouser legs — use the hem line or chalk for the body.'); return; }
+    const s = best.side === 'left' ? 'L' : 'R', lr = best.side;
+    const re = best.kind === 'arm' ? new RegExp(`(_${s}_|${lr})(UpperArm|LowerArm|Hand|Thumb|Index|Middle|Ring|Little)`, 'i') : new RegExp(`(_${s}_|${lr})(UpperLeg|LowerLeg|Foot|Toe)`, 'i');
+    const sel = this.g.template.regionWeights(re);
+    const both = !e.altKey; // snips both sides unless Alt
+    this.g.pushUndo();
+    const cut = (point, dir, rx) => {
+      const cov = this.ws.baker.bake(this.g.mesh, 'planeSel', { point, normal: dir, values: rx, threshold: 0.3 });
+      this.g.applyCoverage(cov, 'cut', false);
+    };
+    cut(best.point, best.dir, sel);
+    if (both) {
+      const o = best.side === 'left' ? 'right' : 'left', so = o === 'left' ? 'L' : 'R';
+      const root = this.ws.customer.root;
+      const mirror = v => { const l = root.worldToLocal(v.clone()); l.x = -l.x; return root.localToWorld(l); };
+      const mp = mirror(best.point), md = mirror(best.point.clone().add(best.dir)).sub(mp).normalize();
+      const re2 = best.kind === 'arm' ? new RegExp(`(_${so}_|${o})(UpperArm|LowerArm|Hand|Thumb|Index|Middle|Ring|Little)`, 'i') : new RegExp(`(_${so}_|${o})(UpperLeg|LowerLeg|Foot|Toe)`, 'i');
+      cut(mp, md, this.g.template.regionWeights(re2));
+    }
+    snipSound();
     this.ws.spend(3);
   }
 
-  applySlit() {
-    const P = this.preset;
-    const g = this.g;
-    // garment hem height in root-local space (posed)
+  // ------------------------------------------------------------------ neckline stencils
+  openStencilTray() {
+    const tray = h('div', { class: 'tray' }, h('div', { class: 'tray-title' }, 'Stencils — drag one onto the body'));
+    for (const n of NECKLINES) {
+      const c = stencilIcon(n);
+      const it = h('div', { class: 'stencil', title: n }, c, h('span', {}, n));
+      it.addEventListener('pointerdown', e => { e.preventDefault(); this.stencilDrag = { kind: n }; this.ws.engine.controls.enabled = false; this.ghost(n, e); });
+      tray.appendChild(it);
+    }
+    document.getElementById('ui').appendChild(tray);
+    this.tray = tray;
+  }
+
+  ghost(n, e) {
+    this.ghostEl?.remove();
+    const g = h('div', { class: 'stencil-ghost' }, stencilIcon(n));
+    document.body.appendChild(g);
+    this.ghostEl = g;
+    this.stencilMove(e);
+  }
+
+  stencilMove(e) {
+    const sd = this.stencilDrag;
+    if (this.ghostEl) { this.ghostEl.style.left = e.clientX + 'px'; this.ghostEl.style.top = e.clientY + 'px'; }
+    sd.screen = null;
+    if (e.target !== this.ws.engine.canvas) return;
+    const hit = this.ws.raycastGarment(e);
+    if (!hit) return;
     const root = this.ws.customer.root;
-    const bb = new THREE.Box3().setFromObject(g.mesh, true);
-    const hem = root.worldToLocal(new THREE.Vector3(0, bb.min.y, 0)).y;
-    const yTop = hem + P.slitH, w = P.slitW / 2;
-    const legX = Math.abs(this.local('leftUpperLeg')?.x || 0.09);
-    let view = 'front', cx = 0, sideView = false;
-    switch (P.slitSide) {
-      case 'left': view = 'left'; sideView = true; break;
-      case 'right': view = 'right'; sideView = true; break;
-      case 'back': view = 'back'; break;
-      case 'front-left': cx = legX; break;
-      case 'front-right': cx = -legX; break;
-    }
-    const cam = this.viewCam(view);
-    let poly;
-    if (sideView) {
-      // side cameras look along x: horizontal axis is z
-      poly = [[0, hem - 0.5, -w], [0, hem - 0.5, w], [0, yTop - w, w], [0, yTop, 0], [0, yTop - w, -w]];
-    } else poly = [[cx - w, hem - 0.5], [cx + w, hem - 0.5], [cx + w, yTop - w], [cx, yTop], [cx - w, yTop - w]];
-    this.bakeLasso(this.polyCanvas(cam, poly), cam, 'cut', true);
+    const lp = root.worldToLocal(hit.point.clone());
+    const camL = root.worldToLocal(this.ws.engine.camera.position.clone());
+    const back = camL.z < 0;
+    const neck = this.local('neck');
+    if (!neck) return;
+    const depth = clamp(neck.y - lp.y, 0.02, 0.5);
+    const spec = this.necklinePoly(sd.kind, depth, this.neck.width);
+    sd.spec = { ...spec, back, depth };
+    if (this.ghostEl) this.ghostEl.style.opacity = '0.25';
+    // project the stencil outline onto the screen on the front (or back) of the chest
+    const zc = (back ? -1 : 1) * 0.16;
+    const cam = this.ws.engine.camera;
+    const r = this.ws.engine.canvas.getBoundingClientRect();
+    const polys = spec.polys;
+    sd.screen = polys[0].map(p => {
+      const w = root.localToWorld(new THREE.Vector3(back ? -p[0] : p[0], Math.min(p[1], neck.y + 0.12), zc)).project(cam);
+      return [r.left + (w.x * 0.5 + 0.5) * r.width, r.top + (-w.y * 0.5 + 0.5) * r.height];
+    });
+  }
+
+  stencilDrop() {
+    const sd = this.stencilDrag;
+    this.stencilDrag = null;
+    this.ghostEl?.remove(); this.ghostEl = null;
+    this.ws.engine.controls.enabled = true;
+    this.ws.engine.controls.mouseButtons.LEFT = -1;
+    this.drawOverlay();
+    if (!sd || !sd.spec || !this.g || this.locked) return;
+    const { polys, through, back } = sd.spec;
+    const cam = this.viewCam(back ? 'back' : 'front');
+    this.g.pushUndo();
+    for (const poly of polys) this.bakeLasso(this.polyCanvas(cam, poly), cam, 'cut', !through, false);
+    snipSound();
+    toast(`${sd.kind} neckline cut, ${(sd.spec.depth * 100).toFixed(0)} cm deep.`);
     this.ws.spend(3);
   }
 
-  // ------------------------------------------------------------------ finish
-  async finish() {
-    const g = this.g;
-    const cov = g.coverage();
-    if (cov.visible < 0.02) { toast('There is almost nothing left of this garment!', 'bad'); return; }
-    const t = g.template;
-    const existing = g.designId && this.ws.game.state.designs.find(d => d.id === g.designId);
-    const name = await promptBox('Save design', 'Name this design (it will be added to your templates):', existing ? existing.name : `${t.displayName || t.name} for ${this.ws.customer.name.split(' ')[0]}`);
-    if (name === null) return;
-    const rec = { id: existing && existing.name === name ? existing.id : uid(), name: name || 'Untitled', templateId: t.id, category: t.category, morphs: { ...g.morphs }, mask: g.maskCanvas.toDataURL('image/png') };
-    const st = this.ws.game.state;
-    const i = st.designs.findIndex(d => d.id === rec.id);
-    if (i >= 0) st.designs[i] = rec; else st.designs.push(rec);
-    g.designId = rec.id; g.designName = rec.name;
-    g.extractPieces();
-    if (!g.pieces.length) { toast('No pattern pieces could be extracted.', 'bad'); return; }
-    this.ws.spend(5);
-    toast(`Design saved · ${g.pieces.length} pattern piece${g.pieces.length > 1 ? 's' : ''}`, 'good');
-    this.ws.setStep('cut');
+  necklinePoly(kind, d, w) {
+    const neck = this.local('neck'), chest = this.local('upperChest') || this.local('chest'), sh = this.local('leftUpperArm');
+    const y0 = neck.y - 0.01, top = neck.y + 0.4;
+    const sw = sh ? Math.abs(sh.x) + 0.05 : 0.2;
+    const arc = (cx, cy, rx, ry, a0, a1, n = 16) => { const out = []; for (let i = 0; i <= n; i++) { const a = a0 + (a1 - a0) * i / n; out.push([cx + Math.cos(a) * rx, cy + Math.sin(a) * ry]); } return out; };
+    switch (kind) {
+      case 'Scoop': return { polys: [[[-w, top], ...arc(0, y0, w, d, Math.PI, 2 * Math.PI), [w, top]]] };
+      case 'Square': return { polys: [[[-w, top], [-w, y0 - d], [w, y0 - d], [w, top]]] };
+      case 'Sweetheart': return { polys: [[[-w, top], [-w, y0], [-w * 0.75, y0 - d * 0.9], [-w * 0.35, y0 - d], [0, y0 - d * 0.65], [w * 0.35, y0 - d], [w * 0.75, y0 - d * 0.9], [w, y0], [w, top]]] };
+      case 'Boat': return { polys: [[[-sw, top], [-sw, y0 + 0.01], [-w, y0 - d * 0.3], [w, y0 - d * 0.3], [sw, y0 + 0.01], [sw, top]]] };
+      case 'Keyhole': return { polys: [[[-0.04, top], [-0.04, y0], ...arc(0, y0 - d * 0.6, Math.max(0.015, w * 0.35), d * 0.4, Math.PI * 0.5, Math.PI * 2.5, 20), [0.04, y0], [0.04, top]]] };
+      case 'Halter': {
+        const cy = chest ? chest.y : neck.y - 0.15;
+        const L = [[-w * 0.6, top], [-w * 0.6, neck.y - 0.03], [-w * 1.2, cy - d * 0.5], [-sw - 0.3, cy - d * 0.5], [-sw - 0.3, top]];
+        return { polys: [L, L.map(([x, y]) => [-x, y])], through: true };
+      }
+      case 'Off-shoulder': {
+        const cy = chest ? chest.y + 0.05 : neck.y - 0.1;
+        return { polys: [[[-1.2, top], [-1.2, cy - d * 0.3], [1.2, cy - d * 0.3], [1.2, top]]], through: true };
+      }
+      default: return { polys: [[[-w, top], [-w, y0], [0, y0 - d], [w, y0], [w, top]]] };
+    }
+  }
+
+  // ------------------------------------------------------------------ decorating (after sewing)
+  openDecoTray(tool) {
+    const st = this.st, o = this.opt;
+    const tray = h('div', { class: 'tray' });
+    const chip = (sel, label, onclick, swatchBg) => h('div', { class: 'chip' + (sel ? ' on' : ''), onclick }, swatchBg ? h('span', { class: 'swatch', style: { background: swatchBg } }) : null, label);
+    const redraw = () => { this.tray?.remove(); this.openDecoTray(tool); };
+    const thread = this.ws.steps.machine.currentThread();
+    if (tool === 'motif') {
+      tray.append(h('div', { class: 'tray-title' }, `Hoop — embroidered in ${thread ? threadLabel(thread) : 'no thread!'} (spool on the machine)`));
+      for (const m of EMBROIDERY_MOTIFS) tray.appendChild(chip(o.motif === m.id, m.name, () => { o.motif = m.id; redraw(); }));
+    }
+    if (tool === 'border') {
+      tray.append(h('div', { class: 'tray-title' }, `Edge stitch in ${thread ? threadLabel(thread) : 'no thread!'}`));
+      for (const b of BORDER_STYLES) tray.appendChild(chip(o.border === b.id, b.name, () => { o.border = b.id; redraw(); }));
+    }
+    if (tool === 'trim') {
+      const opts = [...st.ribbons.map(r => ({ id: 'r:' + r.id, name: `${ribbonLabel(r)} · ${r.length.toFixed(1)} m`, color: r.color })), ...st.fabrics.map(f => ({ id: 'f:' + f.id, name: `Strip of ${fabricById(f.type).name}`, color: f.color }))];
+      if (!o.trimSource || !opts.some(x => x.id === o.trimSource)) o.trimSource = opts[0]?.id || null;
+      tray.append(h('div', { class: 'tray-title' }, 'Trim — pick a ribbon or a fabric strip'));
+      if (!opts.length) tray.appendChild(h('div', { class: 'muted' }, 'No ribbons or fabric. Order some from the catalog.'));
+      for (const x of opts) tray.appendChild(chip(o.trimSource === x.id, x.name, () => { o.trimSource = x.id; redraw(); }, x.color));
+    }
+    if (tool === 'pocket') {
+      tray.append(h('div', { class: 'tray-title' }, 'Pocket shape'));
+      for (const [id, name] of [['square', 'Patch'], ['round', 'Rounded'], ['flap', 'Angled']]) tray.appendChild(chip(o.pocket === id, name, () => { o.pocket = id; redraw(); }));
+    }
+    if (tool === 'button') {
+      if (!o.buttonId || !st.buttons.some(b => b.id === o.buttonId)) o.buttonId = st.buttons[0]?.id || null;
+      tray.append(h('div', { class: 'tray-title' }, 'Button tin'));
+      if (!st.buttons.length) tray.appendChild(h('div', { class: 'muted' }, 'The tin is empty — order buttons from the catalog.'));
+      for (const b of st.buttons) tray.appendChild(chip(o.buttonId === b.id, `${buttonLabel(b)} ×${b.count}`, () => { o.buttonId = b.id; redraw(); }, b.color));
+    }
+    document.getElementById('ui').appendChild(tray);
+    this.tray = tray;
+  }
+
+  decoClick(e) {
+    const hit = this.ws.raycastGarment(e);
+    if (!hit || !hit.uv) return;
+    const all = e.shiftKey && ['border', 'trim'].includes(this.tool);
+    this.place(all ? null : [hit.uv.x * MASK_RES, hit.uv.y * MASK_RES]);
+  }
+
+  place(pt) {
+    const g = this.g, o = this.opt, st = this.st;
+    const pieces = g.pieces;
+    if (pt && !pieceAt(pieces, pt[0], pt[1]) && !['border', 'trim'].includes(this.tool)) { toast('Click on the fabric.'); return; }
+    const thread = this.ws.steps.machine.currentThread();
+    const piece = pt ? (pieceAt(pieces, pt[0], pt[1]) || pieces[0]) : pieces[0];
+    const perimM = !pt ? pieces.reduce((s, p) => s + 2 * (p.widthM + p.heightM) * 0.6, 0) : 2 * (piece.widthM + piece.heightM) * 0.5;
+    let d = null, minutes = 5;
+    switch (this.tool) {
+      case 'motif': {
+        const use = Math.max(0.5, o.motifSize * o.motifSize * 900);
+        if (!thread || thread.length < use) { toast(`Need ${use.toFixed(1)} m of thread on the machine's spool.`, 'bad'); return; }
+        thread.length -= use;
+        d = { kind: 'motif', x: pt[0], y: pt[1], sizeM: o.motifSize, rot: THREE.MathUtils.degToRad(o.rot), motif: o.motif, thread: { type: thread.type, color: thread.color }, dyes: [] };
+        minutes = 8 + o.motifSize * 200; break;
+      }
+      case 'border': {
+        const use = perimM * 2.5;
+        if (!thread || thread.length < use) { toast(`Need ${use.toFixed(1)} m of thread on the machine's spool.`, 'bad'); return; }
+        thread.length -= use;
+        d = { kind: 'border', seed: pt, style: o.border, sizeM: o.borderSize, offsetM: o.borderSize * 0.9 + 0.004, thread: { type: thread.type, color: thread.color }, dyes: [] };
+        minutes = 10 + perimM * 8; break;
+      }
+      case 'trim': {
+        if (!o.trimSource) { toast('No trim material.', 'bad'); return; }
+        const [kind, id] = o.trimSource.split(':');
+        if (kind === 'r') {
+          const r = st.ribbons.find(x => x.id === id);
+          if (!r || r.length < perimM) { toast(`Need ${perimM.toFixed(1)} m of ribbon.`, 'bad'); return; }
+          r.length -= perimM; if (r.length < 0.05) st.ribbons.splice(st.ribbons.indexOf(r), 1);
+          d = { kind: 'trim', seed: pt, widthM: o.trimW, ribbon: { type: r.type, color: r.color }, dyes: [] };
+        } else {
+          const f = st.fabrics.find(x => x.id === id);
+          const rows = f ? Math.ceil((perimM * o.trimW * 2 / fabricById(f.type).width) / CELL) + 1 : 0;
+          if (!f || f.rows < rows) { toast('Not enough of that fabric for a strip.', 'bad'); return; }
+          f.holes = f.holes.slice(rows * f.cols); f.rows -= rows; f.length = f.rows * CELL;
+          if (f.rows <= 0) st.fabrics.splice(st.fabrics.indexOf(f), 1);
+          d = { kind: 'trim', seed: pt, widthM: o.trimW, ribbon: { type: 'tape', color: f.color, fabric: f.type }, dyes: [] };
+        }
+        minutes = 10 + perimM * 6; break;
+      }
+      case 'pocket':
+        d = { kind: 'pocket', x: pt[0], y: pt[1], sizeM: o.pocketSize, shape: o.pocket, dyes: [] }; minutes = 20; break;
+      case 'button': {
+        const b = st.buttons.find(x => x.id === o.buttonId);
+        if (!b || b.count < 1) { toast('No buttons left.', 'bad'); return; }
+        b.count--; if (!b.count) st.buttons.splice(st.buttons.indexOf(b), 1);
+        d = { kind: 'button', x: pt[0], y: pt[1], sizeM: o.buttonSize, button: { type: b.type, color: b.color }, dyes: [] }; minutes = 4; break;
+      }
+    }
+    if (!d) return;
+    d.quality = this.tool === 'button' ? buttonById(d.button.type).quality : d.thread ? threadById(d.thread.type).quality : d.ribbon ? (ribbonById(d.ribbon.type)?.quality || 0.3) : 0.3;
+    g.decals.push(d);
+    this.ws.spend(minutes);
+    this.ws.busy('Stitching…', () => { g.refreshMaterial(); this.renderBelt(); if (this.tray) { const t = this.tool; this.tray.remove(); this.openDecoTray(t); } });
   }
 }
 
+// ---------------------------------------------------------------------------------------------
+const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
+
+function textTex(text, w, hh, font, color, bg) {
+  const c = document.createElement('canvas'); c.width = w; c.height = hh;
+  const ctx = c.getContext('2d');
+  if (bg) { ctx.fillStyle = bg; ctx.fillRect(0, 0, w, hh); }
+  ctx.font = font; ctx.fillStyle = color; ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+  ctx.fillText(text, w / 2, hh / 2 + 2);
+  const t = new THREE.CanvasTexture(c); t.colorSpace = THREE.SRGBColorSpace; t.anisotropy = 4;
+  return t;
+}
+
+// pattern card: paper, a rendered silhouette of the template and its name
+function cardTexture(ws, it, selected) {
+  const W = 512, H = 364;
+  const c = document.createElement('canvas'); c.width = W; c.height = H;
+  const ctx = c.getContext('2d');
+  ctx.fillStyle = it.off ? '#d9d0c0' : it.design ? '#f6e7c4' : '#fbf5e8'; ctx.fillRect(0, 0, W, H);
+  ctx.strokeStyle = selected ? '#1aa0c0' : '#c9b494'; ctx.lineWidth = selected ? 14 : 4; ctx.strokeRect(6, 6, W - 12, H - 12);
+  const th = templateThumb(ws.engine.renderer, it.template);
+  if (th) ctx.drawImage(th, (W - 290) / 2, 24, 290, 250);
+  ctx.fillStyle = '#2b2118'; ctx.font = 'bold 30px Georgia'; ctx.textAlign = 'center';
+  let label = it.label;
+  while (ctx.measureText(label).width > W - 40 && label.length > 4) label = label.slice(0, -2);
+  if (label !== it.label) label += '…';
+  ctx.fillText(label, W / 2, H - 42);
+  ctx.font = 'italic 22px Georgia'; ctx.fillStyle = '#7a6a58';
+  ctx.fillText(it.design ? 'your design' : CATEGORY_LABEL[it.template.category] || it.template.category, W / 2, H - 14);
+  const t = new THREE.CanvasTexture(c); t.colorSpace = THREE.SRGBColorSpace; t.anisotropy = 8;
+  return t;
+}
+
+// front-view silhouette of a template, rendered once into a small canvas
+const thumbs = new WeakMap();
+export function templateThumb(renderer, t) {
+  if (thumbs.has(t)) return thumbs.get(t);
+  const W = 290, H = 250;
+  const geo = new THREE.BufferGeometry();
+  geo.setAttribute('position', new THREE.BufferAttribute(new Float32Array(t.positions), 3));
+  geo.setIndex(new THREE.BufferAttribute(t.indices, 1));
+  geo.computeVertexNormals();
+  const scene = new THREE.Scene();
+  const mesh = new THREE.Mesh(geo, new THREE.MeshLambertMaterial({ color: 0x46719a, side: THREE.DoubleSide }));
+  scene.add(mesh, new THREE.AmbientLight(0xffffff, 0.45));
+  const dl = new THREE.DirectionalLight(0xffffff, 1.6); dl.position.set(0.6, 1, 2); scene.add(dl);
+  const bb = new THREE.Box3().setFromBufferAttribute(geo.attributes.position);
+  const ctr = bb.getCenter(new THREE.Vector3()), size = bb.getSize(new THREE.Vector3());
+  const half = Math.max(size.x / W * H, size.y) * 0.55;
+  const cam = new THREE.OrthographicCamera(-half * W / H, half * W / H, half, -half, 0.01, 10);
+  cam.position.set(ctr.x, ctr.y, ctr.z + 3); cam.lookAt(ctr);
+  const rt = new THREE.WebGLRenderTarget(W, H);
+  const prevRT = renderer.getRenderTarget(), prevClear = renderer.getClearColor(new THREE.Color()), prevA = renderer.getClearAlpha();
+  renderer.setRenderTarget(rt);
+  renderer.setClearColor(0x000000, 0); renderer.clear();
+  renderer.render(scene, cam);
+  const px = new Uint8Array(W * H * 4);
+  renderer.readRenderTargetPixels(rt, 0, 0, W, H, px);
+  renderer.setRenderTarget(prevRT); renderer.setClearColor(prevClear, prevA);
+  rt.dispose(); geo.dispose(); mesh.material.dispose();
+  const c = document.createElement('canvas'); c.width = W; c.height = H;
+  const ctx = c.getContext('2d'); const id = ctx.createImageData(W, H);
+  for (let y = 0; y < H; y++) for (let x = 0; x < W; x++) {
+    const s = ((H - 1 - y) * W + x) * 4, d = (y * W + x) * 4;
+    for (let k = 0; k < 3; k++) id.data[d + k] = Math.round(255 * Math.pow(px[s + k] / 255, 1 / 2.2));
+    id.data[d + 3] = px[s + 3];
+  }
+  ctx.putImageData(id, 0, 0);
+  thumbs.set(t, c);
+  return c;
+}
+
+function stencilIcon(kind) {
+  const c = document.createElement('canvas'); c.width = 64; c.height = 64;
+  const ctx = c.getContext('2d');
+  ctx.fillStyle = '#d8c9a8'; roundRect(ctx, 4, 4, 56, 56, 8); ctx.fill();
+  ctx.fillStyle = '#2b2118';
+  ctx.beginPath();
+  const cx = 32;
+  switch (kind) {
+    case 'Scoop': ctx.ellipse(cx, 14, 15, 18, 0, 0, Math.PI); break;
+    case 'Square': ctx.rect(cx - 13, 8, 26, 24); break;
+    case 'Sweetheart': ctx.moveTo(cx - 15, 8); ctx.lineTo(cx - 15, 18); ctx.quadraticCurveTo(cx - 12, 34, cx, 26); ctx.quadraticCurveTo(cx + 12, 34, cx + 15, 18); ctx.lineTo(cx + 15, 8); break;
+    case 'Boat': ctx.moveTo(8, 8); ctx.lineTo(56, 8); ctx.quadraticCurveTo(cx, 22, 8, 8); break;
+    case 'Keyhole': ctx.rect(cx - 3, 8, 6, 8); ctx.moveTo(cx + 7, 22); ctx.arc(cx, 22, 7, 0, Math.PI * 2); break;
+    case 'Halter': ctx.moveTo(8, 8); ctx.lineTo(cx - 6, 8); ctx.lineTo(cx - 10, 40); ctx.lineTo(8, 40); ctx.moveTo(56, 8); ctx.lineTo(cx + 6, 8); ctx.lineTo(cx + 10, 40); ctx.lineTo(56, 40); break;
+    case 'Off-shoulder': ctx.rect(8, 8, 48, 18); break;
+    default: ctx.moveTo(cx - 14, 8); ctx.lineTo(cx, 36); ctx.lineTo(cx + 14, 8);
+  }
+  ctx.closePath(); ctx.fill();
+  ctx.strokeStyle = '#8a7350'; ctx.lineWidth = 2; ctx.strokeRect(10, 6, 44, 50);
+  return c;
+}
+
+let sctx = null;
+export function snipSound() {
+  try {
+    sctx = sctx || new AudioContext();
+    const t = sctx.currentTime, n = sctx.sampleRate * 0.08;
+    const buf = sctx.createBuffer(1, n, sctx.sampleRate), d = buf.getChannelData(0);
+    for (let i = 0; i < n; i++) d[i] = (Math.random() * 2 - 1) * Math.pow(1 - i / n, 3);
+    const src = sctx.createBufferSource(), f = sctx.createBiquadFilter(), g = sctx.createGain();
+    src.buffer = buf; f.type = 'highpass'; f.frequency.value = 2500; g.gain.value = 0.25;
+    src.connect(f).connect(g).connect(sctx.destination); src.start(t);
+  } catch (e) { /* no audio */ }
+}

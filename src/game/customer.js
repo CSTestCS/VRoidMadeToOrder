@@ -3,7 +3,8 @@ import { createAvatar, applyShading, tintTexture, REPLACES, disposeAvatar } from
 import { Animator, makeWalkClip, makeIdleClip, makePoseClip, WALK_STYLES, IDLE_STYLES, parseFBX, retargetMixamo } from '../engine/anim.js';
 import { captureRest } from '../garment/template.js';
 import { rand, pick, randi } from '../util/rand.js';
-import { FIRST_NAMES, LAST_NAMES } from './data.js';
+import { FEMALE_NAMES, MALE_NAMES, LAST_NAMES } from './data.js';
+import { chooseUnderwear, paintUnderwearSet, detectGender } from './underwear.js';
 
 // A customer: a randomised VRM avatar with walk/idle animations and simple path following.
 export class Customer {
@@ -13,9 +14,13 @@ export class Customer {
     c.entry = entry;
     c.avatar = await createAvatar(buffer, entry.config || {});
     captureRest(c.avatar);
-    c.name = `${pick(FIRST_NAMES)} ${pick(LAST_NAMES)}`;
+    const body = c.avatar.parts.find(p => p.cat === 'body');
+    const cfgG = (entry.config || {}).gender;
+    c.gender = cfgG === 'male' || cfgG === 'female' ? cfgG : (body ? detectGender(c.avatar, body.mesh) : 'female');
+    c.name = `${pick(c.gender === 'male' ? MALE_NAMES : FEMALE_NAMES)} ${pick(LAST_NAMES)}`;
     c.shading = shading;
     c.randomize();
+    await c.dressUnderwear();
     // animations: procedural styles plus any imported Mixamo clips
     const vrm = c.avatar.vrm;
     c.anim = new Animator(vrm);
@@ -49,6 +54,7 @@ export class Customer {
     // natural skin tones from fair to deep
     const tone = Math.pow(Math.random(), 1.6);
     const skinCol = hsl(rand(18, 32), rand(35, 55) + tone * 10, 92 - tone * 52);
+    this.skinCol = skinCol;
     // hair: mostly natural shades, sometimes fantasy colours
     const hairCol = Math.random() < 0.65
       ? pick([hsl(30, 35, 18), hsl(28, 45, 30), hsl(35, 55, 45), hsl(45, 65, 70), hsl(15, 65, 38), hsl(0, 0, 12), hsl(30, 10, 75)])
@@ -76,12 +82,24 @@ export class Customer {
         m.needsUpdate = true;
       }
     }
-    // modest underwear painted onto the skin, worn during fittings
-    const body = A.parts.find(p => p.cat === 'body');
+  }
+
+  // the body texture gets its own canvas copy (tints are cached and shared), then the underwear set on top
+  async dressUnderwear() {
+    const body = this.avatar.parts.find(p => p.cat === 'body');
     const tex = body && body.mesh.material.map;
-    if (tex && tex.image && tex.image.getContext) {
-      paintUnderwear(A, body.mesh, tex.image, pick(['#f4f1ea', '#2a2a2e', '#c9d6e8', '#e8c9cf', '#d9cbb2']));
-      tex.needsUpdate = true;
+    if (!tex || !tex.image || !tex.image.getContext) return;
+    const c = document.createElement('canvas'); c.width = tex.image.width; c.height = tex.image.height;
+    c.getContext('2d').drawImage(tex.image, 0, 0);
+    this.underwear = chooseUnderwear(this.gender, this.skinCol);
+    await paintUnderwearSet(c, this.underwear);
+    const t = tex.clone(); t.image = c; t.source = new THREE.TextureSource(c); t.needsUpdate = true;
+    for (const m of new Set([body.mesh.material, body.mesh.userData.toonMat, body.mesh.userData.pbrMat].filter(Boolean))) {
+      if (m.map !== tex) continue;
+      m.map = t;
+      if (m.emissiveMap === tex) m.emissiveMap = t;
+      if (m.uniforms && m.uniforms.map) m.uniforms.map.value = t;
+      m.needsUpdate = true;
     }
   }
 
@@ -153,77 +171,5 @@ export class Customer {
     this.engine.updaters.delete(this._u);
     if (this.garmentMesh) this.garmentMesh.removeFromParent();
     disposeAvatar(this.avatar);
-  }
-}
-
-// Rasterise briefs (and a bralette on bodies with a bust) into the body's UV texture, choosing the
-// triangles by their rest-pose position relative to the skeleton landmarks.
-function paintUnderwear(avatar, mesh, canvas, color) {
-  const L = avatar.landmarks;
-  if (!L || !L.hips || !L.leftUpperLeg) return;
-  const g = mesh.geometry, P = g.attributes.position, U = g.attributes.uv;
-  const idx = g.index ? g.index.array : null;
-  if (!idx || !U) return;
-  const bm = mesh.bindMatrix, flip = avatar.isV0 ? -1 : 1;
-  const v = new THREE.Vector3();
-  const n = P.count, X = new Float32Array(n), Y = new Float32Array(n), Z = new Float32Array(n);
-  const used = new Set(idx);
-  for (const i of used) { v.fromBufferAttribute(P, i).applyMatrix4(bm); X[i] = v.x * flip; Y[i] = v.y; Z[i] = v.z * flip; }
-  const legTop = L.leftUpperLeg.y, hips = L.hips.y;
-  const chest = (L.chest || L.spine).y, upper = (L.upperChest || L.chest).y, shoulder = L.leftUpperArm ? L.leftUpperArm.y : upper + 0.1;
-  const chestZ = (L.chest || L.spine).z;
-  // bust: how far the front of the chest band sticks out compared with the waist
-  let frontChest = -1, frontWaist = -1;
-  for (const i of used) {
-    if (Math.abs(X[i]) > 0.12) continue;
-    if (Y[i] > chest - 0.02 && Y[i] < upper + 0.05) frontChest = Math.max(frontChest, Z[i] - chestZ);
-    if (Math.abs(Y[i] - (hips + 0.12)) < 0.03) frontWaist = Math.max(frontWaist, Z[i] - chestZ);
-  }
-  const bust = frontChest - frontWaist > 0.015;
-  if (window.__debugUnderwear) console.log('bust', frontChest.toFixed(3), frontWaist.toFixed(3), legTop.toFixed(3), hips.toFixed(3), chest.toFixed(3), upper.toFixed(3), shoulder.toFixed(3), chestZ.toFixed(3));
-  const inBriefs = (x, y) => {
-    const ax = Math.abs(x);
-    const bottom = legTop - 0.075 + Math.max(0, ax - 0.03) * 0.55;
-    return y >= bottom && y <= hips + 0.035 && ax < 0.25;
-  };
-  const inTop = (x, y) => bust && y >= chest - 0.035 && y <= Math.min(shoulder - 0.035, upper + 0.08) && Math.abs(x) < 0.15;
-  const W = canvas.width, H = canvas.height;
-  const ctx = canvas.getContext('2d');
-  const inside = (x, y) => inBriefs(x, y) || inTop(x, y);
-  ctx.fillStyle = color; ctx.strokeStyle = color; ctx.lineWidth = 1.5; ctx.lineJoin = 'round';
-  ctx.beginPath();
-  const partial = [];
-  for (let t = 0; t < idx.length; t += 3) {
-    const a = idx[t], b = idx[t + 1], c = idx[t + 2];
-    const n = inside(X[a], Y[a]) + inside(X[b], Y[b]) + inside(X[c], Y[c]);
-    if (n === 0) continue;
-    if (n < 3) { partial.push(a, b, c); continue; }
-    ctx.moveTo(U.getX(a) * W, U.getY(a) * H); ctx.lineTo(U.getX(b) * W, U.getY(b) * H); ctx.lineTo(U.getX(c) * W, U.getY(c) * H); ctx.closePath();
-  }
-  ctx.fill(); ctx.stroke();
-  // triangles straddling the edge: per-pixel test on the interpolated rest position
-  const rgb = new THREE.Color(color);
-  const cr = Math.round(rgb.r * 255), cg = Math.round(rgb.g * 255), cb = Math.round(rgb.b * 255);
-  for (let t = 0; t < partial.length; t += 3) {
-    const [a, b, c] = [partial[t], partial[t + 1], partial[t + 2]];
-    const ax = U.getX(a) * W, ay = U.getY(a) * H, bx = U.getX(b) * W, by = U.getY(b) * H, cx = U.getX(c) * W, cy = U.getY(c) * H;
-    const x0 = Math.max(0, Math.floor(Math.min(ax, bx, cx)) - 1), x1 = Math.min(W - 1, Math.ceil(Math.max(ax, bx, cx)) + 1);
-    const y0 = Math.max(0, Math.floor(Math.min(ay, by, cy)) - 1), y1 = Math.min(H - 1, Math.ceil(Math.max(ay, by, cy)) + 1);
-    const w = x1 - x0 + 1, hh = y1 - y0 + 1;
-    if (w <= 0 || hh <= 0 || w * hh > 40000) continue;
-    const den = (by - cy) * (ax - cx) + (cx - bx) * (ay - cy);
-    if (Math.abs(den) < 1e-9) continue;
-    const img = ctx.getImageData(x0, y0, w, hh), d = img.data;
-    for (let py = 0; py < hh; py++) for (let px = 0; px < w; px++) {
-      const X0 = x0 + px + 0.5, Y0 = y0 + py + 0.5;
-      const l1 = ((by - cy) * (X0 - cx) + (cx - bx) * (Y0 - cy)) / den;
-      const l2 = ((cy - ay) * (X0 - cx) + (ax - cx) * (Y0 - cy)) / den;
-      const l3 = 1 - l1 - l2;
-      if (l1 < -0.08 || l2 < -0.08 || l3 < -0.08) continue;
-      if (!inside(l1 * X[a] + l2 * X[b] + l3 * X[c], l1 * Y[a] + l2 * Y[b] + l3 * Y[c])) continue;
-      const k = (py * w + px) * 4;
-      d[k] = cr; d[k + 1] = cg; d[k + 2] = cb;
-    }
-    ctx.putImageData(img, x0, y0);
   }
 }
