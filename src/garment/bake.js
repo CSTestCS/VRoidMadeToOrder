@@ -212,9 +212,9 @@ export function hologramMaterial(maskTexture) {
           gl_FragColor = vec4(1.0, 0.25, 0.3, 0.06 + 0.05 * grid);
           return;
         }
-        float a = 0.16 + 0.55 * fres + 0.08 * scan + 0.12 * min(grid, 1.0);
-        gl_FragColor = vec4(uColor * (0.7 + 0.6 * fres) + vec3(0.2) * scan, a);
+        float a = 0.14 + 0.42 * fres + 0.05 * scan + 0.12 * min(grid, 1.0);
+        gl_FragColor = vec4(uColor * (0.45 + 0.35 * fres) + vec3(0.08) * scan, a);
       }`,
-    transparent: true, depthWrite: false, side: THREE.DoubleSide, blending: THREE.AdditiveBlending,
+    transparent: true, depthWrite: false, side: THREE.DoubleSide, blending: THREE.NormalBlending,
   });
 }

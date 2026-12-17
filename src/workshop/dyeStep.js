@@ -1,31 +1,54 @@
 import * as THREE from 'three';
-import { h, toast } from '../util/dom.js';
+import { h, toast, promptBox } from '../util/dom.js';
 import { INGREDIENTS, ingredientById, fabricById } from '../game/data.js';
 import { hex, describeColor, fromHex } from '../util/color.js';
 import { applyDyes } from '../garment/compose.js';
 import { uid } from '../util/rand.js';
 
 // Dye colour from pot contents (Beer–Lambert): transmittance per channel for a white cloth.
-export function mixDye(contents) {
-  let A = [0, 0, 0], units = 0, alum = 0, iron = 0, chalk = 0;
+// opts (all optional, the pot's own settings): water in litres (more water = paler, more dips),
+// heat 0 low / 1 medium / 2 high (hotter extracts more but dulls a little), simmer 0..1 (stirring on
+// after steeping deepens the colour). Mordants brighten, iron and rust sadden, chalk pales, and
+// vinegar or washing soda shift the pH-sensitive dyes (cabbage, berries, logwood, hibiscus...).
+export function mixDye(contents, opts = {}) {
+  let A = [0, 0, 0], units = 0, bright = 0, sad = 0, chalk = 0, ph = 0, fix = 0;
   for (const [id, n] of Object.entries(contents)) {
     if (!n) continue;
     const ing = ingredientById(id);
-    if (ing.effect === 'brighten') alum += n;
-    if (ing.effect === 'sadden') iron += n;
-    if (ing.effect === 'dilute') chalk += n;
-    if (!ing.effect || ing.effect === 'sadden') units += n;
-    for (let k = 0; k < 3; k++) A[k] += ing.absorb[k] * n;
+    if (!ing) continue;
+    if (ing.effect === 'acid') ph -= n;
+    if (ing.effect === 'alkali') ph += n;
   }
-  const strength = 0.55;
+  const phK = Math.min(1, Math.abs(ph) * 0.5);
+  for (const [id, n] of Object.entries(contents)) {
+    if (!n) continue;
+    const ing = ingredientById(id);
+    if (!ing) continue;
+    const pw = ing.power ?? 1;
+    if (ing.effect === 'brighten') bright += n * pw;
+    if (ing.effect === 'sadden') sad += n * pw;
+    if (ing.effect === 'dilute') chalk += n;
+    if (ing.effect === 'fix') fix += n;
+    if (!ing.effect || ing.effect === 'sadden') units += n;
+    let ab = ing.absorb;
+    const shifted = ph < 0 ? ing.absorbAcid : ph > 0 ? ing.absorbBase : null;
+    if (shifted) ab = ab.map((v, k) => v + (shifted[k] - v) * phK);
+    for (let k = 0; k < 3; k++) A[k] += ab[k] * n;
+  }
+  const water = opts.water || 4, heat = opts.heat ?? 1, simmer = opts.simmer || 0;
+  const strength = 0.55 * Math.pow(4 / water, 0.8) * [0.7, 1, 1.3][heat] * (1 + 0.5 * simmer);
   A = A.map(a => a * strength);
   const mean = (A[0] + A[1] + A[2]) / 3;
-  if (alum) A = A.map(a => Math.max(0, a + (a - mean) * Math.min(1, alum * 0.25)));
-  if (iron) { const m2 = (A[0] + A[1] + A[2]) / 3; A = A.map(a => a + (m2 - a) * Math.min(0.8, iron * 0.2)); }
+  if (bright) A = A.map(a => Math.max(0, a + (a - mean) * Math.min(1.2, bright * 0.25)));
+  if (heat === 2) { const m = (A[0] + A[1] + A[2]) / 3; A = A.map(a => a + (m - a) * 0.12); }
+  if (sad) { const m2 = (A[0] + A[1] + A[2]) / 3; A = A.map(a => a + (m2 - a) * Math.min(0.8, sad * 0.2) + 0.05 * sad); }
   if (chalk) A = A.map(a => a * Math.pow(0.72, chalk));
   const T = A.map(a => Math.exp(-a));
-  return { rgb: T, units, fast: alum > 0 };
+  return { rgb: T, units, fast: bright > 0 || fix > 0, ph };
 }
+
+export const HEAT_NAMES = ['low', 'medium', 'high'];
+const freshPot = () => ({ contents: {}, stir: 0, dips: 0, name: null, water: 4, heat: 1, simmer: 0 });
 
 const POT = new THREE.Vector3(-3.0, 1.02, -8.3);   // base of the copper pot (see blender/build_shop.py)
 const WATER = [0.62, 0.7, 0.68];
@@ -43,8 +66,10 @@ export class DyeStep {
   get g() { return this.ws.garment; }
   get pot() {
     const st = this.st;
-    if (!st.pot) st.pot = { contents: {}, stir: 0, dips: 0, name: null };
-    return st.pot;
+    if (!st.pot) st.pot = freshPot();
+    const p = st.pot;
+    if (p.water == null) { p.water = 4; p.heat = 1; p.simmer = 0; }
+    return p;
   }
 
   build() {
@@ -69,6 +94,38 @@ export class DyeStep {
     crate.position.set(-1.55, 0.92, -8.0);
     ws.props.add(crate);
     ws.ia.add(crate, { scope: 'workroom', enabled: () => ws.station === 'pot', label: 'Empty bottles', sub: () => this.pot.stir >= 1 && units(this.pot) ? `Click to bottle “${this.potName()}” for later` : 'Brew and stir a dye first, then bottle it here', onClick: () => this.bottle() });
+    // water jug: each pour adds a litre (paler dye, five more dips)
+    const jug = new THREE.Group();
+    const jpts = [[0.0, 0], [0.06, 0], [0.068, 0.04], [0.07, 0.12], [0.055, 0.19], [0.04, 0.22], [0.046, 0.24]].map(([r, y]) => new THREE.Vector2(r, y));
+    const jbody = new THREE.Mesh(new THREE.LatheGeometry(jpts, 24), new THREE.MeshPhysicalMaterial({ color: 0xd9d4c8, roughness: 0.35, clearcoat: 0.6, emissive: 0x000000 }));
+    const jhandle = new THREE.Mesh(new THREE.TorusGeometry(0.045, 0.009, 8, 16, Math.PI), jbody.material);
+    jhandle.position.set(0.065, 0.13, 0); jhandle.rotation.z = -Math.PI / 2;
+    jug.add(jbody, jhandle);
+    jug.traverse(o => { if (o.isMesh) o.castShadow = true; });
+    jug.position.set(-1.42, 0.92, -8.3);
+    ws.props.add(jug);
+    ws.ia.add(jug, {
+      scope: 'workroom', enabled: () => ws.station === 'pot', label: 'Water jug',
+      sub: () => this.pot.water >= 8 ? 'The pot is full (8 L)' : `Pour in a litre (now ${this.pot.water} L): paler dye, five more dips`,
+      onClick: () => this.addWater(),
+    });
+    // burner dial on the front of the bench
+    const dial = new THREE.Group();
+    const dbase = new THREE.Mesh(new THREE.CylinderGeometry(0.045, 0.045, 0.012, 24), lib.M_Iron);
+    dbase.rotation.x = Math.PI / 2;
+    const dknob = new THREE.Mesh(new THREE.CylinderGeometry(0.028, 0.03, 0.03, 16), new THREE.MeshPhysicalMaterial({ color: 0x1a1a1a, roughness: 0.4, clearcoat: 0.5, emissive: 0x000000 }));
+    dknob.rotation.x = Math.PI / 2; dknob.position.z = 0.02;
+    const dmark = new THREE.Mesh(new THREE.BoxGeometry(0.006, 0.024, 0.004), new THREE.MeshBasicMaterial({ color: 0xffffff }));
+    dmark.position.set(0, 0.012, 0.036);
+    this.dialKnob = new THREE.Group(); this.dialKnob.add(dknob, dmark);
+    dial.add(dbase, this.dialKnob);
+    dial.position.set(-3.0, 0.78, -7.94);
+    ws.props.add(dial);
+    ws.ia.add(dial, {
+      scope: 'workroom', enabled: () => ws.station === 'pot', label: () => `Burner: ${HEAT_NAMES[this.pot.heat]}`,
+      sub: 'Click to turn: low heat gives gentle colours, high heat strong but slightly duller ones',
+      onClick: () => { const p = this.pot; p.heat = (p.heat + 1) % 3; this.renderBelt(); this.ws.ia.refreshTip(); },
+    });
     this.bottles = new THREE.Group();
     ws.props.add(this.bottles);
     this.jars = new THREE.Group();
@@ -132,7 +189,7 @@ export class DyeStep {
   escape() { return false; }
 
   // ------------------------------------------------------------------ state helpers
-  mix() { return mixDye(this.pot.contents); }
+  mix() { return mixDye(this.pot.contents, this.pot); }
   potName() { const p = this.pot; return p.name || (describeColor(this.mix().rgb).replace(/^./, c => c.toUpperCase()) + ' dye'); }
   potColor() {
     const p = this.pot;
@@ -145,9 +202,10 @@ export class DyeStep {
     const p = this.pot;
     if (!units(p)) return 'Click the jars to add herbs and minerals';
     if (p.stir < 1) return `Drag round and round over the pot to stir · ${Math.round(p.stir * 100)}% steeped`;
-    return `Steeped · ${p.dips} dip${p.dips === 1 ? '' : 's'} left · on white cloth: ${describeColor(this.mix().rgb)}`;
+    return `Steeped${p.simmer > 0.02 ? ` · simmered ${Math.round(p.simmer * 100)}%` : ''} · ${p.dips} dip${p.dips === 1 ? '' : 's'} left · on white cloth: ${describeColor(this.mix().rgb)} · keep stirring to deepen`;
   }
-  level() { return Math.min(0.32, 0.2 + units(this.pot) * 0.008); }
+  level() { return Math.min(0.32, 0.08 + this.pot.water * 0.035); }
+  steepedDips() { return Math.round(this.pot.water * 5); }
 
   renderBelt() {
     const p = this.pot, belt = this.ws.belt;
@@ -156,7 +214,11 @@ export class DyeStep {
     belt.append(...[
       h('div', { class: 'belt-note' }, h('span', { class: 'swatch', style: { background: c } }), units(p) ? ` ${this.potName()}` : ' Clear water'),
       h('div', { class: 'belt-note' }, units(p) ? (p.stir >= 1 ? `steeped · ${p.dips} dip(s)` : `stirred ${Math.round(p.stir * 100)}%`) : 'add ingredients'),
-      units(p) ? h('div', { class: 'belt-note muted' }, Object.entries(p.contents).filter(([, n]) => n).map(([id, n]) => `${ingredientById(id).name} ×${n}`).join(', ')) : null].filter(Boolean));
+      h('div', { class: 'belt-note' }, `💧 ${p.water} L · 🔥 ${HEAT_NAMES[p.heat]}${p.simmer > 0.02 ? ` · simmered ${Math.round(p.simmer * 100)}%` : ''}`),
+      units(p) ? h('div', { class: 'belt-note muted' }, Object.entries(p.contents).filter(([, n]) => n).map(([id, n]) => `${ingredientById(id).name} ×${n}`).join(', ')) : null,
+      this.ownedIngredients().length > JARS_PER_PAGE ? h('div', { class: 'row' },
+        h('button', { class: 'tool', title: 'Previous jars', onclick: () => { this.jarPage = Math.max(0, (this.jarPage || 0) - 1); this.refreshJars(); } }, h('span', { class: 'ico' }, '◀'), h('span', { class: 'lbl' }, 'Jars')),
+        h('button', { class: 'tool', title: 'More jars', onclick: () => { this.jarPage = Math.min(Math.ceil(this.ownedIngredients().length / JARS_PER_PAGE) - 1, (this.jarPage || 0) + 1); this.refreshJars(); } }, h('span', { class: 'ico' }, '▶'), h('span', { class: 'lbl' }, 'Jars'))) : null].filter(Boolean));
     const ws = this.ws;
     if (ws.station !== 'pot') return;
     if (!units(p)) ws.hint(Object.keys(this.st.ingredients).length ? 'Click jars to drop ingredients into the pot.' : 'No dye ingredients — order herbs and minerals from the catalog.');
@@ -166,21 +228,27 @@ export class DyeStep {
   }
 
   // ------------------------------------------------------------------ jars
+  ownedIngredients() { return INGREDIENTS.filter(i => (this.st.ingredients[i.id] || 0) > 0); }
+
   refreshJars() {
     const ws = this.ws, st = this.st;
     for (const j of [...this.jars.children]) { ws.ia.remove(j); this.jars.remove(j); }
-    const owned = INGREDIENTS.filter(i => (st.ingredients[i.id] || 0) > 0);
-    owned.slice(0, 16).forEach((ing, i) => {
-      const left = i < 8;
-      const k = left ? i : i - 8;
-      const x = (left ? -3.92 : -2.28) + (k % 2) * 0.2, z = -8.78 + Math.floor(k / 2) * 0.19;
+    const owned = this.ownedIngredients();
+    const pages = Math.max(1, Math.ceil(owned.length / JARS_PER_PAGE));
+    this.jarPage = Math.min(this.jarPage || 0, pages - 1);
+    owned.slice(this.jarPage * JARS_PER_PAGE, (this.jarPage + 1) * JARS_PER_PAGE).forEach((ing, i) => {
+      const left = i < JARS_PER_PAGE / 2;
+      const k = left ? i : i - JARS_PER_PAGE / 2;
+      const x = (left ? -3.94 : -2.4) + (k % 3) * 0.17, z = -8.8 + Math.floor(k / 3) * 0.17;
       const n = st.ingredients[ing.id];
       const jar = makeJar(ing.icon, Math.min(1, 0.25 + n / 12), ing.kind === 'mineral');
+      jar.scale.setScalar(0.85);
       jar.position.set(x, 0.945, z);
       this.jars.add(jar);
+      const eff = { brighten: 'mordant: brightens and fixes', sadden: 'darkens and greys', dilute: 'paler, softer', acid: 'acid: turns berry, cabbage and logwood dyes redder', alkali: 'alkali: turns berry, cabbage and logwood dyes bluer or greener', fix: 'makes the colour wash-fast' }[ing.effect];
       ws.ia.add(jar, {
         scope: 'workroom', enabled: () => ws.station === 'pot',
-        label: `${ing.name} ×${n}`, sub: `${ing.kind}${ing.effect ? ` · ${{ brighten: 'brightens and fixes', sadden: 'dulls and darkens', dilute: 'paler, softer' }[ing.effect]}` : ''} · click to drop a handful in`,
+        label: `${ing.name} ×${n}`, sub: `${ing.kind}${eff ? ' · ' + eff : ing.absorbAcid ? ' · changes colour with vinegar or soda' : ''} · click to drop a handful in`,
         onClick: () => this.addIngredient(ing, jar),
       });
     });
@@ -193,7 +261,7 @@ export class DyeStep {
     if (st.ingredients[ing.id] <= 0) delete st.ingredients[ing.id];
     p.contents[ing.id] = (p.contents[ing.id] || 0) + 1;
     p.name = null;
-    if (p.stir >= 1) { p.dips += 1; p.stir = 0.5; } else p.stir = Math.min(p.stir, 0.5);
+    if (p.stir >= 1) p.stir = 0.6; else p.stir = Math.min(p.stir, 0.6);
     this.ws.spend(1);
     // a handful flies from the jar into the pot
     const blob = new THREE.Mesh(new THREE.IcosahedronGeometry(0.025, 1), new THREE.MeshStandardMaterial({ color: ing.icon, roughness: 0.9 }));
@@ -214,6 +282,17 @@ export class DyeStep {
     this.renderBelt();
   }
 
+  addWater() {
+    const p = this.pot;
+    if (p.water >= 8) { toast('The pot is full.'); return; }
+    p.water += 1;
+    if (p.stir >= 1) { p.dips += 5; p.stir = 0.7; }
+    this.splash = 1; plop();
+    this.ws.spend(1);
+    this.renderBelt();
+    this.ws.ia.refreshTip();
+  }
+
   // ------------------------------------------------------------------ stirring
   angleAt(e) {
     const c = new THREE.Vector3(POT.x, POT.y + this.level(), POT.z).project(this.ws.engine.camera);
@@ -231,12 +310,20 @@ export class DyeStep {
     this.paddleAngle += d;
     this.swirl = Math.min(3, (this.swirl || 0) + Math.abs(d) * 2);
     const p = this.pot;
-    if (!units(p) || p.stir >= 1) return;
+    if (!units(p)) return;
+    if (p.stir >= 1) {
+      // stirring on: the dye simmers deeper (up to +50% strength over three more turns)
+      if (p.simmer >= 1) return;
+      const before = Math.floor(p.simmer * 4);
+      p.simmer = Math.min(1, p.simmer + Math.abs(d) / (Math.PI * 2 * 3));
+      if (Math.floor(p.simmer * 4) !== before) { this.ws.spend(4); this.renderBelt(); }
+      return;
+    }
     p.stir = Math.min(1, p.stir + Math.abs(d) / (Math.PI * 2 * 3));
     if (p.stir >= 1) {
-      if (!p.dips) p.dips = 2 + Math.min(4, Math.ceil(this.mix().units / 2));
+      if (!p.dips) p.dips = this.steepedDips();
       this.ws.spend(10);
-      toast(`Steeped: ${this.potName()} (${p.dips} dips).`, 'good');
+      toast(`Steeped: ${this.potName()} (${p.dips} dips). Keep stirring to simmer it deeper.`, 'good');
     }
     this.renderBelt();
   }
@@ -247,20 +334,22 @@ export class DyeStep {
     this.ws.steps.machine.ring(this.tip, 'Tipping out…');
     if (this.tip >= 1) {
       this.tip = 0; this.ws.steps.machine.ring(null);
-      this.st.pot = { contents: {}, stir: 0, dips: 0, name: null };
+      this.st.pot = freshPot();
       toast('Tipped out. Fresh water in the pot.');
       this.renderBelt();
     }
   }
 
   // ------------------------------------------------------------------ bottles
-  bottle() {
+  async bottle() {
     const p = this.pot;
     if (!units(p)) { toast('The pot only has water in it.'); return; }
     if (p.stir < 1) { toast('Stir it until it has steeped first.'); return; }
-    const dye = { id: uid(), name: this.potName(), rgb: this.mix().rgb, dips: p.dips, recipe: { ...p.contents } };
+    const name = await promptBox('Bottle this dye', 'Name it', this.potName());
+    if (name === null) return;
+    const dye = { id: uid(), name: name.trim() || this.potName(), rgb: this.mix().rgb, dips: p.dips, recipe: { ...p.contents }, water: p.water, heat: p.heat, simmer: p.simmer };
     this.st.dyes.push(dye);
-    this.st.pot = { contents: {}, stir: 0, dips: 0, name: null };
+    this.st.pot = freshPot();
     this.ws.spend(5);
     toast(`Bottled “${dye.name}” (${dye.dips} dips).`, 'good');
     this.refreshBottles(); this.renderBelt();
@@ -278,7 +367,7 @@ export class DyeStep {
         label: d.name, sub: `${d.dips} dip(s) · click to pour it into the pot`,
         onClick: () => {
           if (units(this.pot)) { toast('Tip out or bottle what’s in the pot first (hold the pot to tip it).'); return; }
-          this.st.pot = { contents: { ...d.recipe }, stir: 1, dips: d.dips, name: d.name };
+          this.st.pot = { contents: { ...d.recipe }, stir: 1, dips: d.dips, name: d.name, water: d.water || 4, heat: d.heat ?? 1, simmer: d.simmer || 0 };
           this.st.dyes.splice(this.st.dyes.indexOf(d), 1);
           this.splash = 1; plop();
           this.refreshBottles(); this.renderBelt();
@@ -357,7 +446,7 @@ export class DyeStep {
       p.dips -= 1;
       it.piece.dyes.push(entry);
     }
-    if (p.dips <= 0) { this.st.pot = { contents: {}, stir: 0, dips: 0, name: null }; toast('The dye is spent.'); }
+    if (p.dips <= 0) { this.st.pot = freshPot(); toast('The dye is spent.'); }
     this.ws.spend(15);
     this.ws.busy('Wringing out…', () => { g.refreshMaterial(); this.refreshCloths(); this.renderBelt(); });
   }
@@ -384,6 +473,7 @@ export class DyeStep {
     this.paddle.position.set(POT.x + Math.cos(a) * r, POT.y + lv + 0.02, POT.z + Math.sin(a) * r);
     this.paddle.rotation.set(Math.sin(a) * 0.35, 0, -Math.cos(a) * 0.35);
     this.swirl = Math.max(0, (this.swirl || 0) - dt * 1.5);
+    if (this.dialKnob) this.dialKnob.rotation.z += ((-this.pot.heat * 1.2 + 1.2) - this.dialKnob.rotation.z) * Math.min(1, dt * 8);
     if (this.liquid) {
       this.liquid.rotation.y += dt * this.swirl;
       this.liquid.position.y += Math.sin(performance.now() / 300) * 0.0015 * (1 + this.swirl) + (this.splash || 0) * 0.004;
@@ -394,11 +484,12 @@ export class DyeStep {
       const t = s.userData.t;
       s.position.set(POT.x + Math.sin(t * 9 + s.id) * 0.08, POT.y + lv + 0.05 + t * 0.7, POT.z + Math.cos(t * 7 + s.id) * 0.08);
       s.scale.setScalar(0.12 + t * 0.3);
-      s.material.opacity = Math.sin(t * Math.PI) * 0.22;
+      s.material.opacity = Math.sin(t * Math.PI) * [0.08, 0.22, 0.38][this.pot.heat];
     }
   }
 }
 
+const JARS_PER_PAGE = 24;
 const units = p => Object.values(p.contents || {}).reduce((a, b) => a + b, 0);
 
 function clothColor(p) {

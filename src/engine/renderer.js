@@ -56,7 +56,7 @@ export class Engine {
     this.gtao.updateGtaoMaterial({ radius: 0.35, distanceExponent: 1.5, thickness: 1.0, scale: 1.0, samples: 12 });
     this.gtao.updatePdMaterial({ lumaPhi: 10, depthPhi: 2, normalPhi: 3, radius: 6, rings: 2, samples: 12 });
     this.composer.addPass(this.gtao);
-    this.bloom = new UnrealBloomPass(new THREE.Vector2(size.x, size.y), 0.2, 0.5, 1.6);
+    this.bloom = new UnrealBloomPass(new THREE.Vector2(size.x, size.y), 0.1, 0.4, 2.6);
     this.composer.addPass(this.bloom);
     this.composer.addPass(new OutputPass());
     this.applyQuality();
@@ -65,11 +65,16 @@ export class Engine {
   applyQuality() {
     const q = this.quality;
     this.gtao.enabled = q !== 'low';
-    this.bloom.enabled = q !== 'low';
+    const b = localStorage.getItem('vmto.bloom') || 'subtle';
+    this.bloom.enabled = q !== 'low' && b !== 'off';
+    this.bloom.strength = b === 'normal' ? 0.2 : 0.08;
+    this.bloom.threshold = b === 'normal' ? 1.6 : 2.6;
     this.renderer.shadowMap.enabled = true;
     this.renderer.setPixelRatio(q === 'high' ? Math.min(window.devicePixelRatio, 2) : 1);
     this.resize();
   }
+
+  setBloom(b) { localStorage.setItem('vmto.bloom', b); this.applyQuality(); }
 
   setQuality(q) { this.quality = q; localStorage.setItem('vmto.quality', q); this.applyQuality(); }
 

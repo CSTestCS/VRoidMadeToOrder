@@ -66,6 +66,51 @@ function procedural(kind, rgb) {
         height[i] = h; r.data[i * 4] = r.data[i * 4 + 1] = r.data[i * 4 + 2] = rough * 255; r.data[i * 4 + 3] = 255;
         continue;
       }
+      case 'stripe': case 'seersucker': case 'polka': case 'pinstripe': case 'tartan': {
+        // two-tone weaves: `tone` 0 = the bought colour, 1 = white (or dark for tartan lines)
+        let tone = 0, dark = 0;
+        const weave = 0.92 + 0.08 * fine;
+        if (kind === 'stripe') tone = Math.floor(y / 32) % 2;
+        else if (kind === 'seersucker') { tone = Math.floor(y / 24) % 2; h = tone ? 0.2 + 0.5 * vnoise(x / 6, y / 3) : fine * 0.3; }
+        else if (kind === 'polka') { const cx = (x % 64) - 32, cy = (y % 64) - 32, ox = ((x + 32) % 64) - 32, oy = ((y + 32) % 64) - 32; tone = Math.min(Math.hypot(cx, cy), Math.hypot(ox, oy)) < 9 ? 1 : 0; }
+        else if (kind === 'pinstripe') tone = (x % 32) < 2 ? 0.8 : 0;
+        else { const bx = (x % 128), by = (y % 128); const band = (bx > 40 && bx < 72 ? 1 : 0) + (by > 40 && by < 72 ? 1 : 0); dark = band * 0.32 * (((x + y) % 4) < 2 ? 1 : 0.7); tone = (bx % 64 < 3 || by % 64 < 3) ? 0.7 : 0; }
+        l = weave * (1 - dark); rough = 0.85; if (kind !== 'seersucker') h = fine * 0.5;
+        const c = [rgb[0] + (1 - rgb[0]) * tone, rgb[1] + (1 - rgb[1]) * tone, rgb[2] + (1 - rgb[2]) * tone];
+        a.data[i * 4] = c[0] * l * 245; a.data[i * 4 + 1] = c[1] * l * 245; a.data[i * 4 + 2] = c[2] * l * 245; a.data[i * 4 + 3] = 255;
+        height[i] = h; r.data[i * 4] = r.data[i * 4 + 1] = r.data[i * 4 + 2] = rough * 255; r.data[i * 4 + 3] = 255;
+        continue;
+      }
+      case 'twill': {
+        const d = Math.sin((x + y) * Math.PI / 4);
+        l = 0.88 + 0.08 * d + vnoise(x / 20, y / 20) * 0.04; rough = 0.8; h = d * 0.5 + 0.5; break;
+      }
+      case 'jersey': {
+        const col = Math.abs(Math.sin(x * Math.PI / 6)), row = 0.6 + 0.4 * Math.abs(Math.sin((y + (Math.floor(x / 6) % 2) * 2) * Math.PI / 4));
+        l = 0.86 + 0.12 * col * row; rough = 0.9; h = col * row; break;
+      }
+      case 'mesh': {
+        const hx = (x % 10) - 5, hy = (y % 10) - 5 + ((Math.floor(x / 10) % 2) * 5);
+        const hole = Math.hypot(hx, ((hy % 10) + 10) % 10 - 5) < 3.2;
+        al = hole ? 0.05 : 1; l = 0.92; rough = 0.7; h = hole ? 0 : 0.6; break;
+      }
+      case 'crepe': {
+        const n1 = vnoise(x / 2.5, y / 2.5), n2 = vnoise(x / 7, y / 7);
+        l = 0.9 + (n1 - 0.5) * 0.08 + (n2 - 0.5) * 0.05; rough = 0.55 + n1 * 0.1; h = n1 * 0.7 + n2 * 0.3; break;
+      }
+      case 'tweed': {
+        const n = vnoise(x / 3, y / 3), fleck = hash(Math.floor(x / 2), Math.floor(y / 2));
+        l = 0.75 + n * 0.25 + (fleck > 0.97 ? 0.4 : fleck < 0.03 ? -0.35 : 0); rough = 0.98; h = n + fine * 0.3; break;
+      }
+      case 'organza': {
+        const w = Math.abs(Math.sin(x * Math.PI / 2)) * Math.abs(Math.sin(y * Math.PI / 2));
+        l = 0.95 + w * 0.05; al = 0.4 + 0.25 * w; rough = 0.3; h = w * 0.2; break;
+      }
+      case 'tulle': {
+        // diamond net
+        const edge = Math.abs(Math.sin((x + y) * Math.PI / 8)) < 0.3 || Math.abs(Math.sin((x - y) * Math.PI / 8)) < 0.3;
+        al = edge ? 1 : 0; l = 0.95; rough = 0.6; h = edge ? 0.5 : 0; break;
+      }
       case 'silk': {
         const slub = vnoise(x / 40, y / 3) * 0.06 + vnoise(x / 9, y / 140) * 0.05;
         l = 0.94 + slub; rough = 0.25 + slub; h = slub * 2; break;

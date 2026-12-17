@@ -7,3 +7,5 @@ release/
 public/assets/vrm/*.vrm
 public/assets/shapekeys/*.json
 public/assets/underwear/*.png
+public/assets/skin/*.png
+public/assets/anims/*.fbx

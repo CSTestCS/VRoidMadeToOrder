@@ -81,7 +81,7 @@ export class CutStep {
 
   enter() {
     const ws = this.ws;
-    ws.customer.anim.play('pose');
+    ws.applyPose();
     if (!this.roll || !this.rolls.includes(this.roll)) { this.roll = this.rolls[0] || null; this.scroll = 0; }
     this._key = e => {
       if (e.target.tagName === 'INPUT') return;
@@ -122,7 +122,7 @@ export class CutStep {
     if (!this.rolls.length) ws.hint('You have no fabric — order some from the catalog in the shop.');
     else if (!this.roll) ws.hint('Click a bolt on the shelf to unroll it.');
     else if (g.allCut()) ws.hint('Every piece is cut! Take them to the sewing machine (3).');
-    else if (this.tool === 'scissors') ws.hint('Scissors: click a piece to cut it out · drag across a piece to split · drag across the roll to cut off used cloth · Esc: put down');
+    else if (this.tool === 'scissors') ws.hint('Shears: click a piece on the cloth to cut it out · drag across any piece (on the cloth or in the pile) to split it · drag across the roll to cut off used cloth · Esc: put down');
     else ws.hint('Drag paper pieces from the end of the table onto the cloth · right-click turns · wheel slides the roll · pick up the shears to cut');
   }
 
@@ -399,6 +399,7 @@ export class CutStep {
       const { a, b } = this.cutLine;
       this.cutLine = null;
       if (Math.hypot(b.x - a.x, b.y - a.y) < 12) this.snipAt(a);
+      else if (this.inPile(a) || this.inPile(b)) this.pileSplit(a, b);
       else this.scissorLine(a, b);
       this.draw();
       return;
@@ -408,7 +409,10 @@ export class CutStep {
         const p = this.carry, pl = this.dropPlace(px);
         p.place = { rollId: this.roll.id, type: this.roll.type, color: this.roll.color, ...pl };
         p.status = 'placed';
-        if (!this.valid(p)) toast('That overlaps another piece or hangs off the cloth — move it before cutting.', 'bad');
+        if (!this.valid(p)) {
+          const W = fabricById(this.roll.type).width;
+          toast(Math.min(p.widthM, p.heightM) > W ? `Piece ${p.name} is wider than this cloth (${W.toFixed(2)} m). Pick up the shears and drag across it in the pattern pile to split it in two.` : 'That overlaps another piece or hangs off the cloth — move it before cutting.', 'bad');
+        }
       }
       this.carry = null;
       this.draw();
@@ -488,6 +492,30 @@ export class CutStep {
       default: lx = x; ly = y;
     }
     return [p.x + lx / p.su * R, p.y + ly / p.sv * R];
+  }
+
+  // shears across a paper piece still in the pile: split the pattern before it goes on the cloth
+  pileSplit(a, b) {
+    const slots = this.pileSlots();
+    let s = null;
+    for (let t = 0; t <= 1 && !s; t += 0.02) {
+      const x = a.x + (b.x - a.x) * t, y = a.y + (b.y - a.y) * t;
+      s = slots.find(q => x >= q.x && x <= q.x + q.w && y >= q.y && y <= q.y + q.h && q.p.bitmap[Math.floor((y - q.y) / q.h * q.p.h) * q.p.w + Math.floor((x - q.x) / q.w * q.p.w)]);
+    }
+    if (!s) { toast('Drag the shears across a pattern piece to split it.'); return; }
+    const p = s.p;
+    const toM = v => [p.x + (v.x - s.x) / s.w * p.w, p.y + (v.y - s.y) / s.h * p.h];
+    const dx = b.x - a.x, dy = b.y - a.y, len = Math.hypot(dx, dy) || 1;
+    const ext = Math.max(s.w, s.h) * 2 / len;
+    const A = toM({ x: a.x - dx * ext, y: a.y - dy * ext }), B = toM({ x: b.x + dx * ext, y: b.y + dy * ext });
+    const parts = this.g.split(p, A[0], A[1], B[0], B[1]);
+    if (!parts) { toast('That line does not divide the piece.'); return; }
+    for (const q of parts) { q.status = 'pending'; q.place = null; }
+    snipSound();
+    this.ws.spend(2);
+    toast(`Pattern ${p.name} split into ${parts.map(q => q.name).join(' + ')} — the new edge will be sewn back together.`);
+    this.renderBelt();
+    this.draw();
   }
 
   doSplit(a, b) {

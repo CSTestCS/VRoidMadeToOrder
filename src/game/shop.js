@@ -224,11 +224,28 @@ export class Shop {
     this.doorPivot = pivot;
   }
 
+  // A door on a closer: it is pushed open with a short shove, coasts to a stop, then the closer
+  // pulls it back slowly and it settles against the frame with a small bump.
   swingDoor(open) {
     if (!this.doorPivot) return;
-    const r0 = this.doorPivot.rotation.y, r1 = open ? 1.35 : 0;
-    let t = 0;
-    const u = dt => { t += dt * 2; const k = Math.min(1, t); this.doorPivot.rotation.y = r0 + (r1 - r0) * (1 - Math.cos(k * Math.PI)) / 2; if (k >= 1) this.engine.updaters.delete(u); };
+    const d = this.doorPivot;
+    if (this._doorU) this.engine.updaters.delete(this._doorU);
+    let v = d.userData.vel || 0, t = 0;
+    const target = open ? 1.25 : 0;
+    const k = open ? 9 : 5, c = open ? 6.5 : 3.2;
+    const u = dt => {
+      dt = Math.min(dt, 1 / 30);
+      t += dt;
+      // a push takes a moment to start; the closer is gentle
+      const f = open && t < 0.12 ? 0.4 : 1;
+      const a = (target - d.rotation.y) * k * f - v * c;
+      v += a * dt;
+      d.rotation.y += v * dt;
+      if (!open && d.rotation.y < 0) { d.rotation.y = 0; v = -v * 0.25; if (Math.abs(v) < 0.05) v = 0; }
+      d.userData.vel = v;
+      if (Math.abs(target - d.rotation.y) < 0.002 && Math.abs(v) < 0.01) { d.rotation.y = target; d.userData.vel = 0; this.engine.updaters.delete(u); this._doorU = null; }
+    };
+    this._doorU = u;
     this.engine.updaters.add(u);
   }
 

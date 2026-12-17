@@ -5,6 +5,56 @@ import { captureRest } from '../garment/template.js';
 import { rand, pick, randi } from '../util/rand.js';
 import { FEMALE_NAMES, MALE_NAMES, LAST_NAMES } from './data.js';
 import { chooseUnderwear, paintUnderwearSet, detectGender } from './underwear.js';
+import { builtinFor, builtinAnimBuffer, moodAnim } from './anims.js';
+
+// the replacement skin texture (a neutral VRoid body layout, tinted per customer)
+let skinImg = null;
+export function loadSkinTexture() {
+  if (!skinImg) skinImg = new Promise(res => { const im = new Image(); im.onload = () => res(im); im.onerror = () => res(null); im.src = 'assets/skin/body_skin.png'; });
+  return skinImg;
+}
+function tintSkin(img, oldImg) {
+  const S = 64;
+  const sample = src => { const c = document.createElement('canvas'); c.width = c.height = S; const g = c.getContext('2d'); g.drawImage(src, 0, 0, S, S); return g.getImageData(0, 0, S, S).data; };
+  let tone = [1, 0.86, 0.78];
+  try {
+    const a = sample(img), b = sample(oldImg);
+    const sum = [0, 0, 0], ref = [0, 0, 0]; let n = 0;
+    for (let i = 0; i < a.length; i += 4) {
+      if (a[i] < 215 || b[i + 3] < 200) continue; // skin region of the new map, opaque in the old one
+      for (let k = 0; k < 3; k++) { sum[k] += b[i + k]; ref[k] += a[i + k]; }
+      n++;
+    }
+    if (n > 20) tone = sum.map((v, k) => Math.min(1, v / ref[k]));
+  } catch (e) { console.warn('skin tone sample failed', e); }
+  const c = document.createElement('canvas'); c.width = img.width; c.height = img.height;
+  const g = c.getContext('2d');
+  g.drawImage(img, 0, 0);
+  g.globalCompositeOperation = 'multiply';
+  g.fillStyle = `rgb(${tone.map(v => Math.round(v * 255)).join(',')})`;
+  g.fillRect(0, 0, c.width, c.height);
+  g.globalCompositeOperation = 'destination-in';
+  g.drawImage(img, 0, 0);
+  return c;
+}
+export async function overrideSkin(avatar) {
+  const img = await loadSkinTexture();
+  const body = avatar.parts.find(p => p.cat === 'body');
+  if (!img || !body) return;
+  const old = body.mesh.material.map;
+  if (!old) return;
+  // the supplied skin is a near-white greyscale map; tint it with the tone of the model's own skin
+  // (averaged where the new map is skin, not background) so every customer keeps their complexion
+  const tinted = tintSkin(img, old.image);
+  const t = old.clone(); t.image = tinted; t.source = new THREE.TextureSource(tinted); t.needsUpdate = true;
+  for (const m of new Set([body.mesh.material, body.mesh.userData.toonMat, body.mesh.userData.pbrMat].filter(Boolean))) {
+    if (m.map !== old && m.userData.__srcMap !== old) continue;
+    m.map = t; delete m.userData.__srcMap;
+    if (m.uniforms && m.uniforms.map) m.uniforms.map.value = t;
+    if (m.uniforms && m.uniforms.shadeMultiplyTexture && m.uniforms.shadeMultiplyTexture.value === old) m.uniforms.shadeMultiplyTexture.value = t;
+    m.needsUpdate = true;
+  }
+}
 
 // A customer: a randomised VRM avatar with walk/idle animations and simple path following.
 export class Customer {
@@ -19,23 +69,24 @@ export class Customer {
     c.gender = cfgG === 'male' || cfgG === 'female' ? cfgG : (body ? detectGender(c.avatar, body.mesh) : 'female');
     c.name = `${pick(c.gender === 'male' ? MALE_NAMES : FEMALE_NAMES)} ${pick(LAST_NAMES)}`;
     c.shading = shading;
+    if (!(entry.config || {}).keepSkin) await overrideSkin(c.avatar);
     c.randomize();
     await c.dressUnderwear();
-    // animations: procedural styles plus any imported Mixamo clips
+    // animations: the built-in Mixamo set (by gender) plus any clips imported from the main menu;
+    // the procedural walk/idle only if none of those load
     const vrm = c.avatar.vrm;
     c.anim = new Animator(vrm);
-    const walks = WALK_STYLES.map(s => () => makeWalkClip(vrm, s));
-    const idles = IDLE_STYLES.map(s => () => makeIdleClip(vrm, s));
-    for (const m of mixamo) {
-      const make = () => retargetMixamo(parseFBX(m.key, m.buffer), vrm, m.kind);
-      (m.kind === 'walk' ? walks : idles).push(make);
-    }
-    const tryMake = list => { for (let i = 0; i < 4; i++) { try { return pick(list)(); } catch (e) { console.warn('animation failed', e); } } return null; };
-    c.walkClip = tryMake(walks) || makeWalkClip(vrm, WALK_STYLES[0]);
-    c.idleClip = tryMake(idles) || makeIdleClip(vrm, IDLE_STYLES[0]);
+    const fromBuiltin = a => async () => { const b = await builtinAnimBuffer(a.file); if (!b) throw new Error('missing ' + a.file); return retargetMixamo(parseFBX('builtin:' + a.file, b), vrm, a.kind); };
+    const fromUser = m => async () => retargetMixamo(parseFBX(m.key, m.buffer), vrm, m.kind);
+    const walks = [...builtinFor(c.gender, 'walk').map(fromBuiltin), ...mixamo.filter(m => m.kind === 'walk').map(m => fromUser(m))];
+    const idles = [...builtinFor(c.gender, 'idle').map(fromBuiltin), ...mixamo.filter(m => m.kind !== 'walk').map(m => fromUser(m))];
+    const tryMake = async list => { for (let i = 0; i < 4 && list.length; i++) { try { return await pick(list)(); } catch (e) { console.warn('animation failed', e); } } return null; };
+    c.walkClip = (await tryMake(walks)) || makeWalkClip(vrm, pick(WALK_STYLES));
+    c.idleClip = (await tryMake(idles)) || makeIdleClip(vrm, pick(IDLE_STYLES));
     c.anim.add('walk', c.walkClip);
     c.anim.add('idle', c.idleClip);
     c.anim.add('pose', makePoseClip(vrm, 'apose'));
+    c.anim.add('tpose', makePoseClip(vrm, 'tpose'));
     c.anim.play('idle', 0);
     c.root = c.avatar.root;
     c.root.scale.setScalar(c.heightScale);
@@ -44,6 +95,16 @@ export class Customer {
     c._u = dt => c.update(dt);
     engine.updaters.add(c._u);
     return c;
+  }
+
+  // a situational clip (impatient at the counter, leaving happy or sad), added as its own action
+  async loadMood(mood) {
+    if (this.anim.actions[mood]) return true;
+    const a = moodAnim(mood);
+    if (!a) return false;
+    const b = await builtinAnimBuffer(a.file);
+    if (!b) return false;
+    try { this.anim.add(mood, retargetMixamo(parseFBX('builtin:' + a.file, b), this.avatar.vrm, a.kind)); return true; } catch (e) { console.warn(e); return false; }
   }
 
   randomize() {
@@ -64,12 +125,13 @@ export class Customer {
     const outfit = cat => hsl((outfitHue + randi(-30, 30) + (cat === 'bottom' ? 150 : cat === 'shoes' ? 200 : 0)) % 360, rand(15, 70), rand(cat === 'shoes' ? 15 : 35, 85));
     applyShading(A, this.shading);
     this.filters = {};
+    const itemCol = {};
     for (const p of A.parts) {
       let f = null, mul = null;
       if (p.cat === 'body' || /Face_00_SKIN/.test(p.material)) { f = skin; mul = skinCol; }
       else if (p.cat === 'hair' || /Brow|Lash/.test(p.material)) { f = 'grayscale(1) brightness(1.15)'; mul = hairCol; }
       else if (/EyeIris/.test(p.material)) { f = 'grayscale(1) brightness(1.2)'; mul = eyeCol; }
-      else if (['top', 'bottom', 'dress', 'outer', 'shoes', 'legwear', 'accessory'].includes(p.cat)) { f = 'grayscale(1) brightness(1.05)'; mul = outfit(p.cat); }
+      else if (['top', 'bottom', 'dress', 'outer', 'shoes', 'legwear', 'accessory'].includes(p.cat)) { f = 'grayscale(1) brightness(1.05)'; mul = itemCol[p.item] || (itemCol[p.item] = outfit(p.cat)); }
       if (!f) continue;
       this.filters[p.id] = [f, mul];
       for (const m of new Set([p.mesh.material, p.mesh.userData.toonMat, p.mesh.userData.pbrMat].filter(Boolean))) {
@@ -114,7 +176,7 @@ export class Customer {
   // follow a list of points; resolves on arrival
   walkPath(points) {
     this.path = points.map(p => p.clone());
-    this.anim.play('walk');
+    this.anim.play(this.walkAnim || 'walk');
     return new Promise(res => { this._arrive = res; });
   }
 
@@ -124,10 +186,10 @@ export class Customer {
       const pos = this.root.position;
       const d = new THREE.Vector3(target.x - pos.x, 0, target.z - pos.z);
       const dist = d.length();
-      const speed = this.anim.speedOf('walk') * this.heightScale;
+      const speed = this.anim.speedOf(this.walkAnim || 'walk') * this.heightScale;
       if (dist < 0.05) {
         this.path.shift();
-        if (!this.path.length) { this.anim.play('idle'); const r = this._arrive; this._arrive = null; r && r(); }
+        if (!this.path.length) { this.anim.play(this.idleAnim || 'idle'); const r = this._arrive; this._arrive = null; r && r(); }
       } else {
         const step = Math.min(dist, speed * dt);
         pos.addScaledVector(d.normalize(), step);

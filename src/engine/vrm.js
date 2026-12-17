@@ -64,6 +64,17 @@ export async function parseVRM(arrayBuffer) {
   return { gltf, vrm };
 }
 
+// Which garment a part belongs to: parts of one item share colours. VRoid splits some clothes into
+// several materials (e.g. a blazer body and its collar: ..._CLOTH_01 / _CLOTH_02); those are grouped
+// automatically, and the avatar config can put any parts together ('Item 1'...) or keep one apart.
+export function autoItemKey(p) { return p.material.replace(/\s*\(Instance\)$/, '').replace(/_(CLOTH|SKIN|HAIR|MATCAP)_\d+$/, '_$1'); }
+export function itemKey(p, config = {}) {
+  const g = config.items && config.items[p.id];
+  if (!g || g === 'auto') return 'auto:' + autoItemKey(p);
+  if (g === 'own') return 'own:' + p.id;
+  return 'item:' + g;
+}
+
 // List every renderable part (one per glTF primitive / material).
 export function listParts(vrm) {
   const parts = [];
@@ -179,7 +190,7 @@ export function clearTintCache() { for (const t of tintCache.values()) t.dispose
 export async function createAvatar(arrayBuffer, config = {}) {
   const { vrm, gltf } = await parseVRM(arrayBuffer);
   const parts = listParts(vrm);
-  for (const p of parts) p.cat = (config.parts && config.parts[p.id]) || p.guess;
+  for (const p of parts) { p.cat = (config.parts && config.parts[p.id]) || p.guess; p.item = itemKey(p, config); }
   vrm.scene.traverse(o => { if (o.isMesh) o.material.userData.__orig = true; });
   const avatar = { vrm, gltf, parts, root: new THREE.Group(), config };
   avatar.root.add(vrm.scene);

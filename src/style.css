@@ -70,11 +70,12 @@ hr { border: none; border-top: 1px solid #d8c7aa; margin: 8px 0; }
 .hint { position: fixed; bottom: 14px; left: 50%; transform: translateX(-50%); padding: 6px 14px; font-size: 13px; pointer-events: none !important; }
 .speech { position: fixed; max-width: 380px; padding: 14px 16px; border-radius: 14px; background: #fffdf6; border: 2px solid #3d2b1c; box-shadow: var(--shadow); font-size: 15px; }
 .speech .who { font-weight: 700; color: var(--accent); margin-bottom: 4px; }
-.speech:after { content: ""; position: absolute; left: 30px; bottom: -14px; border: 7px solid transparent; border-top-color: #3d2b1c; }
+.speech:after { content: ""; position: absolute; left: var(--tail, 30px); bottom: -14px; border: 7px solid transparent; border-top-color: #3d2b1c; }
 .meter { display: flex; align-items: center; gap: 6px; font-size: 12px; }
 .meter .bar { flex: 1; height: 8px; background: #e5d6bd; border-radius: 4px; position: relative; }
 .meter .bar > i { position: absolute; top: -3px; width: 4px; height: 14px; background: var(--accent); border-radius: 2px; }
 .meter .bar > b { position: absolute; top: -3px; width: 4px; height: 14px; background: var(--holo); border: 1px solid #136; border-radius: 2px; }
+.meter .bar > b.now { width: 6px; height: 6px; top: 1px; border-radius: 50%; border: 1px solid rgba(0,0,0,0.5); box-shadow: 0 0 0 2px rgba(255,255,255,0.7); }
 
 /* modal */
 .modal-wrap { position: fixed; inset: 0; background: rgba(15, 8, 3, 0.55); display: flex; align-items: center; justify-content: center; z-index: 50; }

@@ -19,8 +19,9 @@ const NECKLINES = ['V-neck', 'Scoop', 'Square', 'Sweetheart', 'Boat', 'Keyhole',
 const DESIGN_TOOLS = [
   { id: 'hand', icon: '🖐', label: 'Hand', tip: 'Drag the glowing handles to reshape · drag elsewhere to look around' },
   { id: 'chalk', icon: '🖍', label: 'Chalk', tip: 'Paint over the hologram to cut that part away · wheel: chalk size' },
-  { id: 'needle', icon: '🪡', label: 'Patch', tip: 'Paint to put fabric back · wheel: size' },
+  { id: 'needle', icon: '➕', label: 'Add back', tip: 'Paint over cut-away areas to put the fabric back · wheel: size' },
   { id: 'scissors', icon: '✂️', label: 'Scissors', tip: 'Draw a loop around what to cut away (front layer) · Shift: through both layers' },
+  { id: 'points', icon: '📍', label: 'Point cut', tip: 'Click points around an area, then click the first point (or press Enter / double-click) to cut it · Backspace: remove last point · Shift: through both layers' },
   { id: 'hem', icon: '📏', label: 'Hem line', tip: 'Point at a height and click to cut everything below · Shift-click cuts above · wheel: tilt' },
   { id: 'snip', icon: '✄', label: 'Snip', tip: 'Click on a sleeve or trouser leg to shorten it there' },
   { id: 'stencil', icon: '◠', label: 'Stencils', tip: 'Drag a neckline from the tray onto the body: drop height sets the depth · wheel while dragging: width' },
@@ -43,6 +44,8 @@ export class DesignStep {
     this.neck = { width: 0.075 };
     this.tilt = 0;
     this.page = 0;
+    this.mirror = true;     // every tool works on both sides of the body (Alt flips it for one action)
+    this.addMode = false;   // cutting tools put fabric back instead
     this.opt = { motif: 'flower', motifSize: 0.05, rot: 0, border: 'running', borderSize: 0.012, trimW: 0.015, trimSource: null, pocket: 'square', pocketSize: 0.12, buttonSize: 0.018, buttonId: null };
   }
 
@@ -101,7 +104,7 @@ export class DesignStep {
     this.handles = [];
     this.handleGroup = new THREE.Group();
     ws.props.add(this.handleGroup);
-    this._hu = () => this.updateHandles();
+    this._hu = () => { this.updateHandles(); if (this.pts) this.drawOverlay(); };
     ws.engine.updaters.add(this._hu);
   }
 
@@ -183,7 +186,7 @@ export class DesignStep {
   // ------------------------------------------------------------------ enter / exit
   enter() {
     const ws = this.ws, eng = ws.engine;
-    ws.customer.anim.play('pose');
+    ws.applyPose();
     const dais = ws.game.shop.pt('Dais_Center');
     eng.controls.target.set(dais.x, 1.0, dais.z);
     eng.controls.enabled = true;
@@ -202,6 +205,7 @@ export class DesignStep {
     eng.canvas.addEventListener('wheel', this._onWheel, { passive: false });
     this._key = e => {
       if (e.target.tagName === 'INPUT') return;
+      if (this.pointKey(e)) { e.preventDefault(); return; }
       if (e.ctrlKey && e.key === 'z') { this.g && !this.locked && this.g.doUndo(); }
       if (e.ctrlKey && e.key === 'y') { this.g && !this.locked && this.g.doRedo(); }
     };
@@ -217,7 +221,7 @@ export class DesignStep {
     if (!this.g) ws.hint('Take a pattern from the board beside the dais to start.');
   }
 
-  escape() { if (this.tool !== 'hand') { this.setTool('hand'); return true; } return false; }
+  escape() { if (this.pts) { this.pts = null; this.drawOverlay(); return true; } if (this.tool !== 'hand') { this.setTool('hand'); return true; } return false; }
 
   exit() {
     const eng = this.ws.engine;
@@ -248,6 +252,8 @@ export class DesignStep {
     for (const t of tools) belt.appendChild(h('button', { class: 'tool' + (this.tool === t.id ? ' held' : ''), title: `${t.label} — ${t.tip}`, onclick: () => this.setTool(this.tool === t.id && t.id !== 'hand' ? 'hand' : t.id) },
       h('span', { class: 'ico' }, t.icon), h('span', { class: 'lbl' }, t.label)));
     belt.appendChild(h('span', { class: 'belt-gap' }));
+    belt.appendChild(h('button', { class: 'tool' + (this.mirror ? ' held' : ''), title: 'Mirror: every tool also works on the other side of the body (hold Alt to flip for one action)', onclick: () => { this.mirror = !this.mirror; this.renderBelt(); this.drawOverlay(); } }, h('span', { class: 'ico' }, '🪞'), h('span', { class: 'lbl' }, this.mirror ? 'Mirror on' : 'Mirror off')));
+    if (!this.decorating) belt.appendChild(h('button', { class: 'tool' + (this.addMode ? ' held' : ''), title: 'Add mode: chalk, scissors, point cut and hem line put fabric back instead of cutting it away', onclick: () => { this.addMode = !this.addMode; this.renderBelt(); this.drawOverlay(); this.ws.hint(this.addMode ? 'Add mode — cutting tools now put fabric back.' : 'Cut mode.'); } }, h('span', { class: 'ico' }, this.addMode ? '➕' : '➖'), h('span', { class: 'lbl' }, this.addMode ? 'Adding' : 'Cutting')));
     if (!this.decorating) {
       belt.appendChild(h('button', { class: 'tool', title: 'Undo (Ctrl+Z)', onclick: () => this.g.doUndo() }, h('span', { class: 'ico' }, '↶'), h('span', { class: 'lbl' }, 'Undo')));
       belt.appendChild(h('button', { class: 'tool', title: 'Redo (Ctrl+Y)', onclick: () => this.g.doRedo() }, h('span', { class: 'ico' }, '↷'), h('span', { class: 'lbl' }, 'Redo')));
@@ -263,7 +269,8 @@ export class DesignStep {
     const paint = t !== 'hand';
     oc.mouseButtons.LEFT = paint ? -1 : THREE.MOUSE.ROTATE;
     oc.mouseButtons.RIGHT = THREE.MOUSE.ROTATE;
-    const cursors = { chalk: 'crosshair', needle: 'crosshair', scissors: 'crosshair', hem: 'row-resize', snip: 'crosshair', motif: 'copy', border: 'crosshair', trim: 'crosshair', pocket: 'copy', button: 'copy', stencil: 'grab' };
+    if (t !== 'points') this.pts = null;
+    const cursors = { points: 'crosshair', chalk: 'crosshair', needle: 'crosshair', scissors: 'crosshair', hem: 'row-resize', snip: 'crosshair', motif: 'copy', border: 'crosshair', trim: 'crosshair', pocket: 'copy', button: 'copy', stencil: 'grab' };
     ws.ia.toolCursor = cursors[t] || '';
     ws.engine.canvas.style.cursor = ws.ia.toolCursor;
     if (this.planeHelper) this.planeHelper.visible = false;
@@ -526,6 +533,7 @@ export class DesignStep {
         this.stroke = { last: 0 }; this.g.pushUndo(); this.brushAt(e, true); break;
       case 'scissors':
         this.lasso = [[e.clientX, e.clientY]]; this.lassoThrough = e.shiftKey; break;
+      case 'points': this.pointClick(e); break;
       case 'hem': this.hemCut(e); break;
       case 'snip': this.snip(e); break;
     }
@@ -551,7 +559,7 @@ export class DesignStep {
       const ctx = lc.getContext('2d'); ctx.fillStyle = '#fff';
       const r = this.ws.engine.canvas.getBoundingClientRect();
       ctx.beginPath(); pts.forEach(([x, y], i) => { const px = (x - r.left) / r.width * 1024, py = (y - r.top) / r.height * 1024; i ? ctx.lineTo(px, py) : ctx.moveTo(px, py); }); ctx.closePath(); ctx.fill();
-      this.bakeLasso(lc, cam, 'cut', !this.lassoThrough);
+      this.bakeLasso(lc, cam, this.op(), !this.lassoThrough, true, this.mirrored(e));
       snipSound();
       this.ws.spend(1);
     }
@@ -580,6 +588,23 @@ export class DesignStep {
       ctx.beginPath(); this.lasso.forEach(([x, y], i) => (i ? ctx.lineTo(x, y) : ctx.moveTo(x, y))); ctx.closePath(); ctx.fill(); ctx.stroke();
       ctx.setLineDash([]);
     }
+    if (this.pts && this.pts.length) {
+      const sp = this.pts.map(v => this.screenOf(v));
+      const m = this.mouse;
+      ctx.strokeStyle = this.addMode ? '#7dffb0' : '#ff5a6a'; ctx.lineWidth = 2; ctx.setLineDash([8, 5]);
+      ctx.fillStyle = this.addMode ? 'rgba(80,255,150,0.12)' : 'rgba(255,80,100,0.12)';
+      ctx.beginPath(); sp.forEach(([x, y], i) => (i ? ctx.lineTo(x, y) : ctx.moveTo(x, y)));
+      if (m && m.target === this.ws.engine.canvas) ctx.lineTo(m.clientX, m.clientY);
+      ctx.closePath(); ctx.fill(); ctx.stroke(); ctx.setLineDash([]);
+      sp.forEach(([x, y], i) => { ctx.fillStyle = i === 0 ? '#ffe08a' : '#ffffff'; ctx.beginPath(); ctx.arc(x, y, i === 0 ? 6 : 4, 0, Math.PI * 2); ctx.fill(); });
+      if (this.mirror) {
+        // ghost of the mirrored shape
+        const root = this.ws.customer.root;
+        const ms = this.pts.map(v => { const l = root.worldToLocal(v.clone()); l.x = -l.x; return this.screenOf(root.localToWorld(l)); });
+        ctx.strokeStyle = 'rgba(255,255,255,0.55)'; ctx.setLineDash([4, 4]);
+        ctx.beginPath(); ms.forEach(([x, y], i) => (i ? ctx.lineTo(x, y) : ctx.moveTo(x, y))); ctx.closePath(); ctx.stroke(); ctx.setLineDash([]);
+      }
+    }
     if (this.stencilDrag && this.stencilDrag.screen) {
       ctx.strokeStyle = '#ffffff'; ctx.lineWidth = 2.5; ctx.setLineDash([7, 5]); ctx.fillStyle = 'rgba(255,80,100,0.18)';
       ctx.beginPath(); this.stencilDrag.screen.forEach(([x, y], i) => (i ? ctx.lineTo(x, y) : ctx.moveTo(x, y))); ctx.closePath(); ctx.fill(); ctx.stroke(); ctx.setLineDash([]);
@@ -597,7 +622,7 @@ export class DesignStep {
     if (!hit) return;
     const cam = this.ws.engine.camera;
     const px = sizeM / (2 * hit.distance * Math.tan(THREE.MathUtils.degToRad(cam.fov / 2))) * innerHeight;
-    ctx.strokeStyle = this.tool === 'needle' ? '#7dffb0' : this.decorating ? '#ffe08a' : '#ff5a6a'; ctx.lineWidth = 2;
+    ctx.strokeStyle = ((this.tool === 'needle') !== this.addMode) && !this.decorating ? '#7dffb0' : this.decorating ? '#ffe08a' : '#ff5a6a'; ctx.lineWidth = 2;
     ctx.beginPath(); ctx.arc(e.clientX, e.clientY, Math.max(3, px / 2), 0, Math.PI * 2); ctx.stroke();
   }
 
@@ -607,11 +632,11 @@ export class DesignStep {
     this.stroke.last = now;
     const hit = this.ws.raycastGarment(e);
     if (!hit) return;
-    const op = this.tool === 'chalk' ? 'cut' : 'restore';
+    const op = (this.tool === 'chalk') !== this.addMode ? 'cut' : 'restore';
     const baker = this.ws.baker;
     let cov = baker.bake(this.g.mesh, 'sphere', { center: hit.point, radius: this.brush, soft: 0.2 });
-    // chalk is mirrored left/right unless Alt is held
-    if (!e.altKey) {
+    // mirrored left/right (Alt flips the belt setting for this stroke)
+    if (this.mirrored(e)) {
       const root = this.ws.customer.root;
       const lp = root.worldToLocal(hit.point.clone()); lp.x = -lp.x;
       const mp = root.localToWorld(lp);
@@ -621,11 +646,78 @@ export class DesignStep {
     this.g.applyCoverage(cov, op, false);
   }
 
-  bakeLasso(canvas, camera, op, frontOnly, push = true) {
+  // cut or add, depending on the belt's mode
+  op() { return this.addMode ? 'restore' : 'cut'; }
+  mirrored(e) { return e && e.altKey ? !this.mirror : this.mirror; }
+
+  // a camera that sees the body flipped left/right: what it projects inside a screen shape is the
+  // mirror image of what the real camera sees there
+  mirrorCam(camera) {
+    const root = this.ws.customer.root;
+    root.updateMatrixWorld(true); camera.updateMatrixWorld();
+    const M = root.matrixWorld.clone().multiply(new THREE.Matrix4().makeScale(-1, 1, 1)).multiply(root.matrixWorld.clone().invert());
+    const c = camera.clone();
+    c.matrixAutoUpdate = false;
+    c.matrix.copy(M.multiply(camera.matrixWorld));
+    c.matrixWorldNeedsUpdate = true;
+    c.updateMatrixWorld(true);
+    return c;
+  }
+
+  bakeLasso(canvas, camera, op, frontOnly, push = true, mirror = false) {
     const tex = new THREE.CanvasTexture(canvas);
     const cov = this.ws.baker.bake(this.g.mesh, 'lasso', { texture: tex, frontOnly }, camera);
+    if (mirror) {
+      const c2 = this.ws.baker.bake(this.g.mesh, 'lasso', { texture: tex, frontOnly }, this.mirrorCam(camera));
+      for (let i = 0; i < cov.length; i++) if (c2[i] > cov[i]) cov[i] = c2[i];
+    }
     tex.dispose();
     this.g.applyCoverage(cov, op, push);
+  }
+
+  // ------------------------------------------------------------------ point-to-point cut
+  pointClick(e) {
+    const hit = this.ws.raycastGarment(e);
+    if (!hit) return;
+    const pts = this.pts || (this.pts = []);
+    if (pts.length >= 3) {
+      const first = this.screenOf(pts[0]);
+      if (Math.hypot(first[0] - e.clientX, first[1] - e.clientY) < 14) { this.finishPoints(e); return; }
+    }
+    if (e.detail >= 2 && pts.length >= 3) { this.finishPoints(e); return; }
+    pts.push(hit.point.clone());
+    this.ptsThrough = e.shiftKey;
+    this.ws.hint(`${pts.length} point${pts.length > 1 ? 's' : ''} · click the first point (or Enter) to ${this.addMode ? 'add' : 'cut'} · Backspace: undo point · Esc: cancel`);
+    this.drawOverlay();
+  }
+
+  screenOf(v) {
+    const p = v.clone().project(this.ws.engine.camera);
+    const r = this.ws.engine.canvas.getBoundingClientRect();
+    return [r.left + (p.x * 0.5 + 0.5) * r.width, r.top + (-p.y * 0.5 + 0.5) * r.height];
+  }
+
+  finishPoints(e) {
+    const pts = this.pts; this.pts = null;
+    if (!pts || pts.length < 3) return;
+    const cam = this.ws.engine.camera, r = this.ws.engine.canvas.getBoundingClientRect();
+    const lc = document.createElement('canvas'); lc.width = lc.height = 1024;
+    const ctx = lc.getContext('2d'); ctx.fillStyle = '#fff';
+    ctx.beginPath();
+    pts.forEach((v, i) => { const [x, y] = this.screenOf(v); const px = (x - r.left) / r.width * 1024, py = (y - r.top) / r.height * 1024; i ? ctx.lineTo(px, py) : ctx.moveTo(px, py); });
+    ctx.closePath(); ctx.fill();
+    this.bakeLasso(lc, cam, this.op(), !this.ptsThrough, true, this.mirrored(e));
+    snipSound();
+    this.ws.spend(1);
+    this.ws.hint(DESIGN_TOOLS.find(t => t.id === 'points').tip);
+    this.drawOverlay();
+  }
+
+  pointKey(e) {
+    if (this.tool !== 'points' || !this.pts) return false;
+    if (e.key === 'Enter') { this.finishPoints(e); return true; }
+    if (e.key === 'Backspace') { this.pts.pop(); if (!this.pts.length) this.pts = null; this.drawOverlay(); return true; }
+    return false;
   }
 
   // ------------------------------------------------------------------ body-relative helpers
@@ -687,7 +779,7 @@ export class DesignStep {
     const y = this.ws.customer.root.worldToLocal(hit.point.clone()).y;
     const { point, normal } = this.hemPlane(y, !e.shiftKey);
     const cov = this.ws.baker.bake(this.g.mesh, 'plane', { point, normal });
-    this.g.applyCoverage(cov, 'cut');
+    this.g.applyCoverage(cov, this.op());
     snipSound();
     this.ws.spend(3);
   }
@@ -714,11 +806,11 @@ export class DesignStep {
     const s = best.side === 'left' ? 'L' : 'R', lr = best.side;
     const re = best.kind === 'arm' ? new RegExp(`(_${s}_|${lr})(UpperArm|LowerArm|Hand|Thumb|Index|Middle|Ring|Little)`, 'i') : new RegExp(`(_${s}_|${lr})(UpperLeg|LowerLeg|Foot|Toe)`, 'i');
     const sel = this.g.template.regionWeights(re);
-    const both = !e.altKey; // snips both sides unless Alt
+    const both = this.mirrored(e);
     this.g.pushUndo();
     const cut = (point, dir, rx) => {
       const cov = this.ws.baker.bake(this.g.mesh, 'planeSel', { point, normal: dir, values: rx, threshold: 0.3 });
-      this.g.applyCoverage(cov, 'cut', false);
+      this.g.applyCoverage(cov, this.op(), false);
     };
     cut(best.point, best.dir, sel);
     if (both) {
@@ -864,6 +956,24 @@ export class DesignStep {
     if (!hit || !hit.uv) return;
     const all = e.shiftKey && ['border', 'trim'].includes(this.tool);
     this.place(all ? null : [hit.uv.x * MASK_RES, hit.uv.y * MASK_RES]);
+    // the same decoration on the other side of the body
+    if (!all && this.mirrored(e) && ['motif', 'pocket', 'button', 'border', 'trim'].includes(this.tool)) {
+      const m = this.mirrorHit(hit);
+      if (m && m.uv && Math.hypot(m.uv.x - hit.uv.x, m.uv.y - hit.uv.y) * MASK_RES > 6) this.place([m.uv.x * MASK_RES, m.uv.y * MASK_RES]);
+    }
+  }
+
+  // find the garment surface at the mirror image of a hit (seen from the mirrored camera position)
+  mirrorHit(hit) {
+    const root = this.ws.customer.root, cam = this.ws.engine.camera;
+    const mir = v => { const l = root.worldToLocal(v.clone()); l.x = -l.x; return root.localToWorld(l); };
+    const target = mir(hit.point), from = mir(cam.position.clone());
+    const dir = target.clone().sub(from).normalize();
+    const rc = new THREE.Raycaster(from, dir);
+    const hits = rc.intersectObject(this.g.mesh, false);
+    if (!hits.length) return null;
+    hits.sort((a, b) => a.point.distanceTo(target) - b.point.distanceTo(target));
+    return hits[0].point.distanceTo(target) < 0.05 ? hits[0] : null;
   }
 
   place(pt) {

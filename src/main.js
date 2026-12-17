@@ -2,13 +2,14 @@ import * as THREE from 'three';
 import { Engine } from './engine/renderer.js';
 import { h, ui, clearUI, mount, toast, modal, confirmBox, fade, fmtMoney, promptBox } from './util/dom.js';
 import { getFile, putFile, delFile, getKV, putKV, pickFiles } from './engine/storage.js';
-import { createAvatar, disposeAvatar, CATEGORIES, applyShading } from './engine/vrm.js';
+import { createAvatar, disposeAvatar, CATEGORIES, applyShading, tintTexture, itemKey } from './engine/vrm.js';
 import { captureRest, extractTemplate, applyShapeKeyFile, isTemplateCategory } from './garment/template.js';
 import { loadFabricAssets } from './garment/fabricTex.js';
 import { UVBaker } from './garment/bake.js';
 import { Shop } from './game/shop.js';
 import { detectGender } from './game/underwear.js';
-import { Customer } from './game/customer.js';
+import { Customer, overrideSkin } from './game/customer.js';
+import { BUILTIN_ANIMS } from './game/anims.js';
 import { generateRequest } from './game/requests.js';
 import { newGame, saveGame, loadGame, hasSave, clockText } from './game/state.js';
 import { Workshop, requestMeters } from './workshop/workshop.js';
@@ -174,7 +175,9 @@ class Game {
     const inShop = () => this.mode === 'shop';
     ia.add(shop.sign, { scope: 'shop', enabled: inShop, label: () => this.state.open ? 'Sign: OPEN' : 'Sign: CLOSED', sub: () => this.state.open ? 'Click to flip it to CLOSED' : this.state.minutes >= CLOSE_AT ? 'It’s past closing time' : 'Click to flip it to OPEN and let customers in', onClick: () => this.toggleSign() });
     ia.add(shop.catalog, { scope: 'shop', enabled: inShop, label: 'Supplier catalog', sub: 'Fabric, thread, dyes, trims and buttons — delivered to the back room', onClick: () => openCatalog(this) });
-    for (const c of shop.curtains) ia.add(c, { scope: 'shop', enabled: inShop, label: 'Workroom', sub: () => this.customer ? 'Take the order ticket first' : 'Customers come back here for fittings', onClick: () => toast(this.customer ? 'Stamp the order ticket first, then take them to the back room.' : 'The fitting room — customers go there once you accept a commission.') });
+    for (const c of shop.curtains) ia.add(c, { scope: 'shop', enabled: inShop, label: () => this.workshop ? 'Back to the workroom' : 'Workroom',
+      sub: () => this.workshop ? `${this.workshop.customer.name} is waiting on the dais` : this.customer ? 'Take the order ticket first' : 'Customers come back here for fittings',
+      onClick: () => { if (this.workshop) { this.workshop.resume(); return; } toast(this.customer ? 'Stamp the order ticket first, then take them to the back room.' : 'The fitting room — customers go there once you accept a commission.'); } });
     // ledger book on the counter
     const book = new THREE.Group();
     const cover = new THREE.Mesh(new THREE.BoxGeometry(0.26, 0.035, 0.34), new THREE.MeshPhysicalMaterial({ color: 0x2f4a3a, roughness: 0.6, clearcoat: 0.3 }));
@@ -223,6 +226,9 @@ class Game {
     modal('Settings', h('div', { class: 'col' },
       h('label', {}, 'Graphics quality (low disables ambient occlusion and bloom) '), q,
       h('label', {}, 'Customer shading '), s,
+      h('label', {}, h('input', { type: 'checkbox', checked: (localStorage.getItem('vmto.meters') || 'on') === 'on', onchange: e => { localStorage.setItem('vmto.meters', e.target.checked ? 'on' : 'off'); if (this.workshop) this.workshop.drawTicket(); } }), ' Order hints: mark how close your garment is on the order ticket’s scales'),
+      h('label', {}, 'Lamp glow (bloom) '),
+      h('select', { onchange: e => this.engine.setBloom(e.target.value) }, [['off', 'Off'], ['subtle', 'Subtle'], ['normal', 'Strong']].map(([v, l]) => h('option', { value: v, selected: (localStorage.getItem('vmto.bloom') || 'subtle') === v }, l))),
       h('div', { class: 'muted' }, 'Controls: left-drag orbits the camera in the back room, right-drag pans, wheel zooms. Esc opens the pause menu in the shop.')), { width: 420 });
   }
 
@@ -262,6 +268,7 @@ class Game {
     await fade(true);
     if (this._drift) this.engine.updaters.delete(this._drift);
     const avatar = await createAvatar((await this.buffer(entry)).slice(0), entry.config);
+    if (!entry.config.keepSkin) await overrideSkin(avatar);
     captureRest(avatar);
     applyShading(avatar, this.shading);
     const vrm = avatar.vrm;
@@ -278,12 +285,33 @@ class Game {
     this.engine.controls.enabled = true;
     this.engine.controls.minDistance = 0.5; this.engine.controls.maxDistance = 5;
     const cfg = entry.config.parts || (entry.config.parts = {});
+    const items = entry.config.items || (entry.config.items = {});
+    const tint = () => {
+      // preview: every item gets its own colour so grouping is visible
+      const cols = {};
+      let n = 0;
+      for (const p of avatar.parts) {
+        p.item = itemKey(p, entry.config);
+        if (!['top', 'bottom', 'dress', 'outer', 'shoes', 'legwear', 'accessory'].includes(p.cat)) continue;
+        const col = cols[p.item] || (cols[p.item] = `hsl(${(n++ * 67) % 360}, 60%, 62%)`);
+        for (const m of new Set([p.mesh.material, p.mesh.userData.toonMat, p.mesh.userData.pbrMat].filter(Boolean))) {
+          if (!m.map) continue;
+          const src = m.userData.__srcMap || (m.userData.__srcMap = m.map);
+          m.map = tintTexture(src, 'grayscale(1) brightness(1.05)', col);
+          if (m.uniforms && m.uniforms.map) m.uniforms.map.value = m.map;
+          m.needsUpdate = true;
+        }
+      }
+    };
     let solo = null;
     const refresh = () => { for (const p of avatar.parts) p.mesh.visible = !solo || solo === p || ['body', 'face', 'hair'].includes(p.cat) && solo.cat !== 'body'; };
     const rows = avatar.parts.map(p => {
-      const sel = h('select', { onchange: e => { p.cat = e.target.value; cfg[p.id] = p.cat; } }, CATEGORIES.map(c => h('option', { value: c.id, selected: p.cat === c.id }, c.label)));
+      const sel = h('select', { onchange: e => { p.cat = e.target.value; cfg[p.id] = p.cat; tint(); } }, CATEGORIES.map(c => h('option', { value: c.id, selected: p.cat === c.id }, c.label)));
+      const cur = items[p.id] || 'auto';
+      const itemSel = h('select', { title: 'Parts set to the same item always get the same colour', onchange: e => { if (e.target.value === 'auto') delete items[p.id]; else items[p.id] = e.target.value; tint(); } },
+        [['auto', 'Item: auto'], ['own', 'Item: on its own'], ...[1, 2, 3, 4, 5, 6, 7, 8].map(i => [String(i), `Item ${i}`])].map(([v, l]) => h('option', { value: v, selected: cur === v }, l)));
       const row = h('tr', { onmouseenter: () => { solo = p; refresh(); }, onmouseleave: () => { solo = null; refresh(); } },
-        h('td', { style: { fontSize: '11px', wordBreak: 'break-all' } }, p.material), h('td', {}, sel));
+        h('td', { style: { fontSize: '11px', wordBreak: 'break-all' } }, p.material), h('td', {}, sel), h('td', {}, itemSel));
       return row;
     });
     const close = async () => {
@@ -301,12 +329,19 @@ class Game {
         h('select', { onchange: e => { entry.config.gender = e.target.value; } },
           [['auto', 'Auto-detect'], ['female', 'Female (names, bras 80%)'], ['male', 'Male (names, no bras)']].map(([v, l]) => h('option', { value: v, selected: (entry.config.gender || 'auto') === v }, l))),
         h('span', { class: 'muted' }, `detected: ${(() => { const b = avatar.parts.find(p => p.cat === 'body'); return b ? detectGender(avatar, b.mesh) : '?'; })()}`)),
-      h('div', { class: 'muted' }, 'Hover a part to show it alone. Set each part’s category: clothing parts are removed for fittings, and a finished garment replaces matching categories (dresses replace tops and bottoms).'),
+      h('label', { class: 'row' }, h('input', { type: 'checkbox', checked: !!entry.config.keepSkin, onchange: async e => {
+        entry.config.keepSkin = e.target.checked;
+        await this.saveAvatarLibrary();
+        this.engine.updaters.delete(u); disposeAvatar(avatar);
+        this.configureAvatar(entry);
+      } }), ' Keep this model’s own skin texture (otherwise the shop’s standard skin is used, tinted per customer)'),
+      h('div', { class: 'muted' }, 'Hover a part to show it alone. Set each part’s category: clothing parts are removed for fittings, and a finished garment replaces matching categories (dresses replace tops and bottoms). Parts set to the same item (e.g. a blazer and its collar) always share a colour; the preview colours each item differently.'),
       h('div', { class: 'scroll grow' }, h('table', { class: 'inv' }, rows)),
       h('div', { class: 'row' },
-        h('button', { onclick: () => { for (const p of avatar.parts) { p.cat = p.guess; delete cfg[p.id]; } close(); } }, 'Reset to guesses'),
+        h('button', { onclick: () => { for (const p of avatar.parts) { p.cat = p.guess; delete cfg[p.id]; delete items[p.id]; } close(); } }, 'Reset to guesses'),
         h('span', { class: 'grow' }),
         h('button', { class: 'primary', onclick: close }, 'Done'))));
+    tint();
     await fade(false);
   }
 
@@ -336,7 +371,9 @@ class Game {
     const body = h('div', { class: 'col' });
     const draw = () => {
       body.innerHTML = '';
-      body.appendChild(h('p', { class: 'muted' }, 'Customers pick a random walk and idle from the built-in procedural set plus any Mixamo clips you add. Download from mixamo.com as FBX (“With Skin” or “Without Skin”, 30 fps, In Place unchecked is fine — root motion is removed).'));
+      body.appendChild(h('p', { class: 'muted' }, 'Customers pick a random walk and idle from the built-in Mixamo set (matched to their body type) plus any clips you add here. Download from mixamo.com as FBX (“With Skin” or “Without Skin”, 30 fps; root motion is removed). In the workroom customers stand with their idle; the 🧍 T-pose button on the dock holds them still.'));
+      body.appendChild(h('div', { class: 'card col' }, h('b', {}, 'Built in'),
+        h('div', { class: 'muted', style: { fontSize: '12px' } }, BUILTIN_ANIMS.map(a => `${a.file.replace(/([a-z])([A-Z])/g, '$1 $2')} (${a.kind}${a.gender !== 'any' ? ', ' + a.gender : ''}${a.mood ? ', ' + a.mood : ''})`).join(' · '))));
       for (const m of this.mixamo) body.appendChild(h('div', { class: 'card row' }, h('b', { class: 'grow' }, m.name), h('span', { class: 'tag' }, m.kind),
         h('button', { class: 'small danger', onclick: async () => { this.mixamo.splice(this.mixamo.indexOf(m), 1); await delFile(m.key); await putKV('mixamo', this.mixamo); draw(); } }, 'Remove')));
       const add = kind => async () => {
@@ -401,7 +438,7 @@ class Game {
     this.hud.money.textContent = fmtMoney(st.money);
     this.hud.sign.textContent = st.open ? '● Open' : '○ Closed';
     this.hud.sign.style.color = st.open ? 'var(--good)' : 'var(--bad)';
-    this.hint.textContent = this.customer ? (this.reqCard ? `${this.customer.name} slides an order ticket across the counter.` : `${this.customer.name} is coming in…`) : st.open ? 'Waiting for customers… (the catalog and ledger are on the counter)' : st.minutes >= CLOSE_AT ? 'Closing time.' : 'Flip the sign in the window to OPEN to let customers in.';
+    this.hint.textContent = this.workshop ? `${this.workshop.customer.name} is waiting in the back room — click the curtain to carry on with the commission.` : this.customer ? (this.reqCard ? `${this.customer.name} slides an order ticket across the counter.` : `${this.customer.name} is coming in…`) : st.open ? 'Waiting for customers… (the catalog and ledger are on the counter)' : st.minutes >= CLOSE_AT ? 'Closing time.' : 'Flip the sign in the window to OPEN to let customers in.';
   }
 
   toggleSign() {
@@ -451,7 +488,7 @@ class Game {
       this.refreshHUD();
       await c.walkPath([P('Path_Door_Out')]);
       this.shop.swingDoor(true);
-      await new Promise(r => setTimeout(r, 350));
+      await new Promise(r => setTimeout(r, 650));
       await c.walkPath([P('Path_Door_In'), P('Path_Counter')]);
       this.shop.swingDoor(false);
       c.faceTo(this.engine.camera.position);
@@ -492,6 +529,8 @@ class Game {
       h('div', { class: 'stamp-mark' })));
     this.placeBubble();
     this.refreshHUD();
+    // a customer in a hurry fidgets impatiently at the counter
+    if (req.urgency.id === 'rush') c.loadMood('impatient').then(ok => { if (ok && this.customer === c && !this.workshop) { c.idleAnim = 'impatient'; c.anim.play('impatient', 0.5); } });
   }
 
   placeBubble() {
@@ -501,7 +540,12 @@ class Game {
     head.project(this.engine.camera);
     const x = (head.x * 0.5 + 0.5) * window.innerWidth, y = (-head.y * 0.5 + 0.5) * window.innerHeight;
     const b = this.bubble;
-    b.style.left = Math.max(10, Math.min(window.innerWidth - 400, x - 40)) + 'px';
+    // keep clear of the order ticket on the right
+    const card = this.reqCard?.getBoundingClientRect();
+    const right = card && card.width ? card.left - 12 : window.innerWidth - 10;
+    const left = Math.max(10, Math.min(right - b.offsetWidth, x - 40));
+    b.style.left = left + 'px';
+    b.style.setProperty('--tail', Math.max(16, Math.min(b.offsetWidth - 30, x - left)) + 'px');
     b.style.top = Math.max(60, y - b.offsetHeight - 14) + 'px';
   }
 
@@ -515,8 +559,9 @@ class Game {
     toast(`${c.name} pays a ${fmtMoney(req.down)} down payment.`, 'good');
     this.mode = 'workshop';
     clearUI();
+    c.idleAnim = null;
     c.setExpression('happy', 0.3);
-    await c.walkPath([new THREE.Vector3(0, 0, -2.2), new THREE.Vector3(0, 0, -3.4)]);
+    await this.walkToWorkroom(c);
     this.workshop = new Workshop(this, c, req);
     await this.workshop.enter();
   }
@@ -530,11 +575,35 @@ class Game {
     await this.walkOut(c);
   }
 
+  // round the end of the counter, through the curtained doorway and up to the dais, with the
+  // camera following along instead of waiting in the shop
+  async walkToWorkroom(c) {
+    const V = (x, z) => new THREE.Vector3(x, 0, z);
+    this.shop.openCurtain(true);
+    const walking = c.walkPath([V(1.3, -0.15), V(1.65, -1.7), V(3.1, -2.45), V(3.1, -3.55), V(1.75, -3.8), V(0.6, -5.45)]);
+    const cam = this.engine.camera, ctl = this.engine.controls;
+    const want = new THREE.Vector3(), look = new THREE.Vector3();
+    const follow = dt => {
+      const p = c.root.position;
+      if (p.z > -2.0) want.set(2.45, 1.7, 1.0);
+      else if (p.z > -3.3) want.set(3.1, 1.65, -1.35);
+      else if (p.x > 1.5) want.set(3.1, 1.6, -3.1);
+      else want.set(0.0, 1.45, -3.6);
+      look.set(p.x, p.y + 1.1, p.z);
+      cam.position.lerp(want, 1 - Math.exp(-dt * 1.8));
+      ctl.target.lerp(look, 1 - Math.exp(-dt * 3.5));
+      cam.lookAt(ctl.target);
+    };
+    this.engine.updaters.add(follow);
+    await walking;
+    this.engine.updaters.delete(follow);
+  }
+
   async walkOut(c) {
     const P = n => this.shop.pt(n);
     await c.walkPath([P('Path_Door_In')]);
     this.shop.swingDoor(true);
-    await new Promise(r => setTimeout(r, 300));
+    await new Promise(r => setTimeout(r, 650));
     await c.walkPath([P('Path_Door_Out')]);
     this.shop.swingDoor(false);
     await c.walkPath([P('Spawn_Outside')]);
@@ -549,16 +618,18 @@ class Game {
     const ws = this.workshop;
     this.workshop = null;
     this.mode = 'shop';
-    c.root.rotation.y = Math.PI;
-    c.root.position.set(0, 0, -2.6);
+    c.root.rotation.y = Math.PI / 4;
+    c.root.position.set(3.1, 0, -2.7);
     c.lookAt(null);
     c.anim.play('idle', 0);
     this.enterShop();
     await saveGame(this.state);
     await fade(false);
+    const mood = res.abandoned || res.stars <= 2 ? 'sad' : res.stars >= 4 ? 'happy' : null;
+    if (mood && await c.loadMood(mood)) c.walkAnim = mood;
     const msg = res.abandoned ? `${c.name} leaves empty-handed.` : `${c.name} paid ${fmtMoney(res.pay + res.tip)} more (${res.stars}★).`;
     toast(msg, res.abandoned || res.stars <= 2 ? 'bad' : 'good');
-    await c.walkPath([this.shop.pt('Path_Counter')]);
+    await c.walkPath([new THREE.Vector3(1.65, 0, -1.7), new THREE.Vector3(1.6, 0, 0.3)]);
     await this.walkOut(c);
     if (ws?.garment) { ws.garment.dispose(); ws.garment = null; }
   }

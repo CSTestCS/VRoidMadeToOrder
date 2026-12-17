@@ -32,6 +32,7 @@ export const IDLE_STYLES = [
 const ARM_DIRS = {
   down: { upper: [0.34, -0.94, -0.05], lower: [0.3, -0.94, 0.16] },
   apose: { upper: [0.71, -0.71, 0], lower: [0.68, -0.72, 0.1] },
+  tpose: { upper: [1, -0.02, 0], lower: [1, -0.02, 0.02] },
   clasp: { upper: [0.26, -0.88, 0.4], lower: [-0.62, -0.3, 0.72] },
   hips: { upper: [0.62, -0.7, -0.33], lower: [-0.52, -0.84, 0.18] },
   behind: { upper: [0.24, -0.86, -0.45], lower: [-0.78, -0.18, -0.6] },
@@ -185,6 +186,22 @@ for (const s of ['Left', 'Right']) {
   }
 }
 
+// clips made on a VRoid character uploaded to Mixamo keep VRoid's own bone names
+const VROID_MAP = {
+  J_Bip_C_Hips: 'hips', J_Bip_C_Spine: 'spine', J_Bip_C_Chest: 'chest', J_Bip_C_UpperChest: 'upperChest', J_Bip_C_Neck: 'neck', J_Bip_C_Head: 'head',
+};
+for (const [s, side] of [['L', 'left'], ['R', 'right']]) {
+  Object.assign(VROID_MAP, {
+    [`J_Bip_${s}_Shoulder`]: `${side}Shoulder`, [`J_Bip_${s}_UpperArm`]: `${side}UpperArm`, [`J_Bip_${s}_LowerArm`]: `${side}LowerArm`, [`J_Bip_${s}_Hand`]: `${side}Hand`,
+    [`J_Bip_${s}_UpperLeg`]: `${side}UpperLeg`, [`J_Bip_${s}_LowerLeg`]: `${side}LowerLeg`, [`J_Bip_${s}_Foot`]: `${side}Foot`, [`J_Bip_${s}_ToeBase`]: `${side}Toes`,
+  });
+  for (const f of ['Thumb', 'Index', 'Middle', 'Ring', 'Little']) {
+    const seg = f === 'Thumb' ? ['Metacarpal', 'Proximal', 'Distal'] : ['Proximal', 'Intermediate', 'Distal'];
+    for (let i = 1; i <= 3; i++) VROID_MAP[`J_Bip_${s}_${f}${i}`] = `${side}${f}${seg[i - 1]}`;
+  }
+}
+Object.assign(MIXAMO_MAP, VROID_MAP);
+
 const fbxCache = new Map();
 export function parseFBX(key, buffer) {
   if (!fbxCache.has(key)) fbxCache.set(key, new FBXLoader().parse(buffer, ''));
@@ -199,8 +216,8 @@ export function retargetMixamo(asset, vrm, kind) {
   const tracks = [];
   const restRotInv = new THREE.Quaternion(), parentRestWorld = new THREE.Quaternion(), qa = new THREE.Quaternion();
   const v = new THREE.Vector3();
-  const hipsObj = asset.getObjectByName('mixamorigHips');
-  if (!hipsObj) throw new Error('Not a Mixamo rig (no mixamorigHips)');
+  const hipsObj = asset.getObjectByName('mixamorigHips') || asset.getObjectByName('J_Bip_C_Hips');
+  if (!hipsObj) throw new Error('Not a Mixamo or VRoid rig (no hips bone)');
   const motionHipsHeight = hipsObj.position.y;
   const vrmHipsY = vrm.humanoid.getNormalizedBoneNode('hips').getWorldPosition(v).y;
   const vrmRootY = vrm.scene.getWorldPosition(v).y;

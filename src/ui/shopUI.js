@@ -79,7 +79,7 @@ export function openCatalog(game) {
   const get = (k, def) => (k in sel ? sel[k] : def);
   const dots = (k, colors, round) => h('div', { class: 'row dots' }, colors.map(c => h('span', { class: 'swatch' + (get(k, colors[0]) === c ? ' on' : ''), style: { background: c, borderRadius: round ? '50%' : '3px' }, title: c, onclick: () => { sel[k] = c; book.redraw(); } })));
   const sections = [
-    { label: 'Fabrics', color: '#8c2f39', perPage: 2,
+    { label: 'Fabrics', color: '#8c2f39', perPage: 3,
       intro: () => h('div', { class: 'intro' }, h('h2', {}, 'Fabrics'), h('p', {}, 'Bolts cut to length. Every bolt arrives on the shelf behind your cutting table.'), h('p', { class: 'muted' }, 'Width matters: wider cloth fits bigger pattern pieces.')),
       items: () => FABRICS.map(f => () => {
         const color = get('fc' + f.id, f.colors[0]), len = get('fl' + f.id, 2);
@@ -100,10 +100,10 @@ export function openCatalog(game) {
             dots('tc' + t.id, t.colors),
             h('div', { class: 'row' }, h('span', { class: 'grow' }), order(`Order · ${fmtMoney(t.price)}`, () => buy(t.price, () => st.threads.push({ id: uid(), type: t.id, color, length: t.len }), `a spool of ${t.name}`)))));
       }) },
-    { label: 'Dye stuffs', color: '#5f8a3a', perPage: 4,
-      intro: () => h('div', { class: 'intro' }, h('h2', {}, 'Herbs & minerals'), h('p', {}, 'Jars for the dye bench. Alum brightens and fixes, iron saddens, chalk softens.')),
+    { label: 'Dye stuffs', color: '#5f8a3a', perPage: 6,
+      intro: () => h('div', { class: 'intro' }, h('h2', {}, 'Herbs & minerals'), h('p', {}, 'Jars for the dye bench. Alum, tin and cream of tartar brighten and fix; iron and rust sadden; chalk softens; salt makes colours wash-fast.'), h('p', { class: 'muted' }, 'Vinegar and washing soda shift berry, cabbage, hibiscus and logwood dyes from pink to blue or green.')),
       items: () => INGREDIENTS.map(i => () => h('div', { class: 'entry small' }, h('div', { class: 'plate jar', style: { background: i.icon } }),
-        h('div', { class: 'col grow' }, h('h3', {}, i.name), h('div', { class: 'muted' }, `${i.kind}${i.effect ? ' · ' + i.effect : ''} · in your jar: ${st.ingredients[i.id] || 0}`),
+        h('div', { class: 'col grow' }, h('h3', {}, i.name), h('div', { class: 'muted' }, `${i.kind}${i.effect ? ' · ' + i.effect : i.absorbAcid ? ' · pH-sensitive' : ''} · in your jar: ${st.ingredients[i.id] || 0}`),
           h('div', { class: 'row' }, h('span', { class: 'grow price' }, fmtMoney(i.price) + ' a handful'),
             order('+1', () => buy(i.price, () => { st.ingredients[i.id] = (st.ingredients[i.id] || 0) + 1; }, `a handful of ${i.name}`)),
             order('+5', () => buy(i.price * 5, () => { st.ingredients[i.id] = (st.ingredients[i.id] || 0) + 5; }, `5 × ${i.name}`)))))) },

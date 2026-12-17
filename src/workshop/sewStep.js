@@ -82,7 +82,7 @@ export class SewStep {
   dispose() { this.ws.engine.updaters.delete(this._anim); this.stopHum(); this.ring(null); }
 
   enter() {
-    this.ws.customer.anim.play('pose');
+    this.ws.applyPose();
     this.refresh();
   }
   exit() { this.stopSew(); }

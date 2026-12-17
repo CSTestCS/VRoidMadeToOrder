@@ -43,18 +43,29 @@ export class Workshop {
     c.avatar.vrm.springBoneManager?.reset();
     c.strip();
     c.setExpression('relaxed', 0.4);
-    c.anim.play('pose', 0);
+    this.applyPose(0);
     c.lookAt(this.engine.camera);
     this.engine.scene.add(this.props);
     this.buildBell();
     for (const s of Object.values(this.steps)) s.build && s.build();
-    this.ia.setScope('workroom');
     shop.openCurtain(false);
+    await this.attach('dais');
+    await fade(false);
+  }
+
+  // workroom UI, clock and keys (on entering, and on coming back from the shop)
+  async attach(station) {
+    this.game.mode = 'workshop';
+    this.ia.setScope('workroom');
     this.buildUI();
     this.station = null;
-    await this.goto('dais', true);
-    await fade(false);
-    this._tick = dt => { this.game.advance(dt / 3); this.updateClock(); };
+    await this.goto(station, true);
+    this._tick = dt => {
+      this.game.advance(dt / 5); this.updateClock();
+      // keep the ticket's hint markers current while it is unfolded
+      this._tkT = (this._tkT || 0) + dt;
+      if (this._tkT > 1.5) { this._tkT = 0; if (showMeters() && this.ticket && !this.ticket.classList.contains('mini')) this.drawTicket(); }
+    };
     this.engine.updaters.add(this._tick);
     this._key = e => {
       if (e.target.tagName === 'INPUT' || document.querySelector('.modal-wrap')) return;
@@ -89,6 +100,8 @@ export class Workshop {
       this.dock.appendChild(h('button', { class: 'station' + (this.station === s.id ? ' here' : '') + (ok ? '' : ' locked'), title: `${s.label}${ok ? '' : ' — ' + this.whyNot(s.id)}`,
         onclick: () => this.goto(s.id) }, h('span', { class: 'ico' }, s.icon), h('span', { class: 'lbl' }, s.label)));
     }
+    this.dock.appendChild(h('button', { class: 'station' + (this.posed ? ' here' : ''), title: 'Ask the customer to hold still in a T-pose (otherwise they stand naturally)', onclick: () => { this.posed = !this.posed; this.applyPose(); this.drawDock(); } }, h('span', { class: 'ico' }, '🧍'), h('span', { class: 'lbl' }, 'T-pose')));
+    this.dock.appendChild(h('button', { class: 'station', title: 'Go out to the shop; the commission waits here', onclick: () => this.stepOut() }, h('span', { class: 'ico' }, '🚪'), h('span', { class: 'lbl' }, 'Shop')));
   }
 
   drawTicket() {
@@ -97,9 +110,19 @@ export class Workshop {
     this.ticket.append(
       h('div', { class: 'tk-head' }, h('b', {}, `No. ${String(this.game.state.stats.customers + 1).padStart(3, '0')}`), h('span', {}, c.name)),
       h('div', { class: 'tk-what' }, `${CATEGORY_LABEL[r.category]} — ${r.noun}`),
-      h('div', { class: 'tk-body' }, h('p', {}, '“' + r.text + '”'), requestMeters(r),
+      h('div', { class: 'tk-body' }, h('p', {}, '“' + r.text + '”'), requestMeters(r, this.liveMeasure()),
+        showMeters() && this.garment ? h('div', { class: 'muted', style: { fontSize: '11px' } }, 'Light marks show how your garment measures up right now (Settings → order hints).') : null,
         h('div', { class: 'row', style: { marginTop: '8px' } }, h('span', { class: 'muted grow' }, `Budget ${fmtMoney(r.budget)} · paid ${fmtMoney(r.down)}`),
           h('button', { class: 'small danger', onclick: e => { e.stopPropagation(); this.abandon(); } }, 'Tear up ticket'))));
+  }
+
+  // how the garment currently scores on the order's scales (for the ticket's hint markers)
+  liveMeasure() {
+    if (!showMeters() || !this.garment) return null;
+    try {
+      const m = measureGarment(this.garment, refAreas(this.game.templates.list));
+      return m;
+    } catch (e) { return null; }
   }
 
   updateClock() {
@@ -109,7 +132,7 @@ export class Workshop {
     this.clock.innerHTML = '';
     this.clock.append(
       h('span', {}, `🕰 ${clockText(st.minutes)}`),
-      h('span', { style: { color: left < 0 ? 'var(--bad)' : left < 45 ? '#e0a050' : '#9fe0a8', fontWeight: 700 } }, left < 0 ? ` ${Math.round(-left)} min late` : ` · due in ${Math.floor(left / 60)}h ${Math.round(left % 60)}m`));
+      h('span', { style: { color: left < 0 ? 'var(--bad)' : left < 45 ? '#e0a050' : '#9fe0a8', fontWeight: 700 } }, left < 0 ? ` ${Math.round(-left)} min late` : ` · due in ${Math.floor(Math.round(left) / 60)}h ${Math.round(left) % 60}m`));
   }
 
   hint(text) { this.hintEl.textContent = text || ''; this.hintEl.style.display = text ? 'block' : 'none'; }
@@ -238,9 +261,38 @@ export class Workshop {
     return hits[0] || null;
   }
 
+  // customers stand naturally (their idle animation) unless asked to hold a T-pose
+  applyPose(fadeT = 0.4) { this.customer.anim.play(this.posed ? 'tpose' : 'idle', fadeT); }
+
+  // leave the commission as it is and go back out to the shop (to buy supplies, or just to look);
+  // the customer waits on the dais and the curtain brings you back
+  async stepOut() {
+    if (this.busyMove) return;
+    this.lastStation = this.station || 'dais';
+    this.engine.updaters.delete(this._tick);
+    window.removeEventListener('keydown', this._key);
+    this.ia.clearHover();
+    if (this.current) { await this.current.exit(); this.current = null; }
+    this.station = null;
+    this.ia.toolCursor = '';
+    this.customer.anim.play('idle');
+    await fade(true);
+    this.game.enterShop();
+    await fade(false);
+    toast(`${this.customer.name} waits in the back room. Click the curtain to go back.`);
+  }
+
+  async resume() {
+    await fade(true);
+    this.applyPose(0);
+    await this.attach(this.lastStation || 'dais');
+    await fade(false);
+  }
+
   menu() {
     const m = modal('Workroom', h('div', { class: 'col' },
       h('p', { class: 'muted' }, 'Keys 1–4 walk to a station. Right-drag looks around. Esc puts down the current tool.'),
+      h('button', { class: 'primary', onclick: () => { m.close(); this.stepOut(); } }, 'Step out to the shop (keeps the commission)'),
       h('button', { onclick: () => { m.close(); this.game.settings(); } }, 'Settings'),
       h('button', { class: 'danger', onclick: () => { m.close(); this.abandon(); } }, 'Give up this commission')), { width: 360 });
   }
@@ -349,12 +401,20 @@ export function ding(freq = 1760, dur = 1.2) {
   } catch (e) { /* no audio */ }
 }
 
-export function requestMeters(r) {
-  const row = (label, lo, hi, v) => h('div', { class: 'meter' }, h('span', { style: { width: '70px' } }, lo), h('div', { class: 'bar' }, h('i', { style: { left: `calc(${v * 100}% - 2px)` } })), h('span', { style: { width: '80px', textAlign: 'right' } }, hi));
+export const showMeters = () => (localStorage.getItem('vmto.meters') || 'on') === 'on';
+
+// the customer's wishes as scales; with `m` (a measured garment) each scale also shows where the
+// garment sits now, tinted by how close it is
+export function requestMeters(r, m = null) {
+  const near = d => (d < 0.12 ? '#3aa860' : d < 0.25 ? '#d8a030' : '#d04040');
+  const row = (lo, hi, v, cur) => h('div', { class: 'meter' }, h('span', { style: { width: '70px' } }, lo),
+    h('div', { class: 'bar' }, h('i', { style: { left: `calc(${v * 100}% - 2px)` } }),
+      cur == null ? null : h('b', { class: 'now', title: `Your garment: ${Math.round(cur * 100)}% (wanted ${Math.round(v * 100)}%)`, style: { left: `calc(${Math.max(0, Math.min(1, cur)) * 100}% - 3px)`, background: near(Math.abs(cur - v)) } })),
+    h('span', { style: { width: '80px', textAlign: 'right' } }, hi));
   const t = r.targets;
   return h('div', { class: 'col' },
-    row('', 'Modest', 'Revealing', t.exposure), row('', 'Simple', 'Decorated', t.deco),
-    r.color ? h('div', { class: 'muted' }, `Colour: ${r.color.name}`) : row('', 'Monotone', 'Colourful', t.colorful),
-    row('', 'Budget', 'Luxury', t.lux),
+    row('Modest', 'Revealing', t.exposure, m?.exposure), row('Simple', 'Decorated', t.deco, m?.deco),
+    r.color ? h('div', { class: 'muted' }, `Colour: ${r.color.name}`) : row('Monotone', 'Colourful', t.colorful, m?.colorful),
+    row('Budget', 'Luxury', t.lux, m?.lux),
     r.tags.length ? h('div', { class: 'muted' }, 'Feel: ' + r.tags.join(', ')) : null);
 }
