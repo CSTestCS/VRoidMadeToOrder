@@ -1,0 +1,44 @@
+{
+  "name": "vroid-made-to-order",
+  "productName": "VRoid Made To Order",
+  "version": "0.1.0",
+  "description": "A tailoring shop game where you design clothes for VRoid customers.",
+  "main": "electron/main.cjs",
+  "type": "module",
+  "scripts": {
+    "dev": "vite",
+    "build:web": "vite build",
+    "start": "npm run build:web && electron .",
+    "dist:win": "npm run build:web && electron-builder --win portable --x64"
+  },
+  "build": {
+    "appId": "com.vroidmadetoorder.game",
+    "productName": "VRoid Made To Order",
+    "files": [
+      "dist/**",
+      "electron/**",
+      "package.json"
+    ],
+    "directories": {
+      "output": "release"
+    },
+    "win": {
+      "target": [
+        "portable"
+      ],
+      "signAndEditExecutable": false
+    },
+    "portable": {
+      "artifactName": "VRoidMadeToOrder-${version}-portable.exe"
+    }
+  },
+  "dependencies": {
+    "@pixiv/three-vrm": "^3.6.1",
+    "three": "^0.187.0"
+  },
+  "devDependencies": {
+    "electron": "^45.8.1",
+    "electron-builder": "^26.18.0",
+    "vite": "^8.4.4"
+  }
+}

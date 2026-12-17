@@ -1,0 +1,32 @@
+<!DOCTYPE html><html><body style="margin:0"><canvas id="c" width="1800" height="700"></canvas>
+<script type="module">
+import * as THREE from 'three';
+import { Customer } from '/src/game/customer.js';
+import { makeIdleClip, makeWalkClip, IDLE_STYLES, WALK_STYLES } from '/src/engine/anim.js';
+window.__debugUnderwear = true;
+const r = new THREE.WebGLRenderer({ canvas: document.getElementById('c'), antialias: true });
+r.outputColorSpace = THREE.SRGBColorSpace; r.toneMapping = THREE.AgXToneMapping;
+const scene = new THREE.Scene(); scene.background = new THREE.Color(0x445566);
+scene.add(new THREE.HemisphereLight(0xffffff, 0x554433, 1.5)); const dl = new THREE.DirectionalLight(0xffffff, 2.5); dl.position.set(1, 2, 3); scene.add(dl);
+const cam = new THREE.PerspectiveCamera(22, 1800 / 700, 0.1, 50); cam.position.set(0, 0.9, 9.5); cam.lookAt(0, 0.85, 0);
+const engine = { scene, updaters: new Set() };
+const q = new URLSearchParams(location.search);
+const which = q.get('m') || 'MikaOffice1';
+const kind = q.get('k') || 'idle';
+const buf = await (await fetch('/assets/vrm/' + which + '.vrm')).arrayBuffer();
+const styles = kind === 'idle' ? IDLE_STYLES : WALK_STYLES;
+const cs = [];
+for (let i = 0; i < styles.length; i++) {
+  const c = await Customer.create(engine, { config: {} }, buf.slice(0), { shading: 'pbr' });
+  const clip = kind === 'idle' ? makeIdleClip(c.avatar.vrm, styles[i]) : makeWalkClip(c.avatar.vrm, styles[i]);
+  if (q.get('stop')) { c.anim.mixer.stopAllAction(); c.anim.current = null; }
+  c.anim.add('t', clip); c.anim.play('t', 0);
+  if (q.get('strip')) c.strip();
+  c.root.position.x = (i - (styles.length - 1) / 2) * 1.0;
+  cs.push(c);
+}
+const t = +(q.get('t') || 0.4);
+for (let k = 0; k < 20; k++) for (const u of engine.updaters) u(t / 20);
+r.render(scene, cam);
+window.__done = true;
+</script></body></html>

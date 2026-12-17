@@ -1,0 +1,8 @@
+node_modules/
+dist/
+release/
+*.blend1
+
+# user-supplied VRM models (restrictive licences) - copy them in locally, see README
+public/assets/vrm/*.vrm
+public/assets/shapekeys/*.json
