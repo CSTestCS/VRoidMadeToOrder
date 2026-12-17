@@ -53,7 +53,9 @@ npm start            # run in Electron
 npm run dist:win     # Windows portable .exe in release/
 ```
 
-The built-in customer and template models aren't in the repository because their licences restrict redistribution. Put them in `public/assets/vrm/` before building:
+A prebuilt portable exe is in `dist/`, stored with Git LFS (run `git lfs pull` after cloning). To update it, copy the new build from `release/` into `dist/` and commit. The web build goes to `webdist/`.
+
+The built-in customer and template models aren't in the source tree (only inside the prebuilt exe) because their licences restrict redistribution. Put them in `public/assets/vrm/` before building:
 
 - `MikaOffice1.vrm`, `ManagerYensenSuit.vrm`: built-in customers
 - `ModelClothes.vrm`: the source of the built-in clothing templates
