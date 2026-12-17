@@ -1,6 +1,13 @@
-const { app, BrowserWindow, ipcMain, Menu, shell } = require('electron');
+const { app, BrowserWindow, ipcMain, Menu, shell, protocol, net } = require('electron');
+const { pathToFileURL } = require('url');
 const path = require('path');
 const fs = require('fs');
+
+// Serve the game from app://game/ so fetch(), IndexedDB and module scripts work like on the web.
+protocol.registerSchemesAsPrivileged([{ scheme: 'app', privileges: { standard: true, secure: true, supportFetchAPI: true, stream: true } }]);
+const DIST = path.join(__dirname, '..', 'dist');
+app.commandLine.appendSwitch('ignore-gpu-blocklist');
+if (process.env.VMTO_SMOKE) { app.commandLine.appendSwitch('use-angle', 'swiftshader'); app.commandLine.appendSwitch('enable-unsafe-swiftshader'); }
 
 function createWindow() {
   const win = new BrowserWindow({
@@ -10,7 +17,22 @@ function createWindow() {
   });
   Menu.setApplicationMenu(null);
   win.once('ready-to-show', () => { win.maximize(); win.show(); });
-  win.loadFile(path.join(__dirname, '..', 'dist', 'index.html'));
+  win.loadURL('app://game/index.html');
+  // automated smoke test: VMTO_SMOKE=<png path> captures the main menu once loaded, then quits
+  if (process.env.VMTO_SMOKE) {
+    win.webContents.on('console-message', e => console.log('[page]', e.message));
+    const t0 = Date.now();
+    const poll = setInterval(async () => {
+      const done = await win.webContents.executeJavaScript('!!window.__done').catch(() => false);
+      if (!done && Date.now() - t0 < 300000) return;
+      clearInterval(poll);
+      await new Promise(r => setTimeout(r, 6000));
+      const img = await win.webContents.capturePage();
+      fs.writeFileSync(process.env.VMTO_SMOKE, img.toPNG());
+      console.log('smoke', done ? 'loaded' : 'TIMEOUT', ((Date.now() - t0) / 1000).toFixed(1) + 's');
+      app.quit();
+    }, 1000);
+  }
   win.webContents.on('before-input-event', (e, input) => {
     if (input.type === 'keyDown' && input.key === 'F11') win.setFullScreen(!win.isFullScreen());
     if (input.type === 'keyDown' && input.key === 'F12') win.webContents.toggleDevTools();
@@ -35,5 +57,13 @@ ipcMain.handle('open-exports', () => {
 });
 ipcMain.on('quit', () => app.quit());
 
-app.whenReady().then(createWindow);
+app.whenReady().then(() => {
+  protocol.handle('app', req => {
+    const rel = decodeURIComponent(new URL(req.url).pathname).replace(/^\/+/, '');
+    const file = path.normalize(path.join(DIST, rel || 'index.html'));
+    if (!file.startsWith(DIST)) return new Response('forbidden', { status: 403 });
+    return net.fetch(pathToFileURL(file).toString());
+  });
+  createWindow();
+});
 app.on('window-all-closed', () => app.quit());

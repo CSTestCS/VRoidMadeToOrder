@@ -48,6 +48,7 @@ class Game {
       await this.engine.loadEnvironment('assets/hdri/shop.hdr');
       step(0.1, 'Building the shop…');
       this.shop = await new Shop(this.engine).load();
+      { const v = this.shop.views().shop; this.engine.setView(v.pos, v.target); }
       step(0.3, 'Unrolling fabric…');
       await loadFabricAssets(p => step(0.3 + p * 0.25, 'Unrolling fabric…'));
       step(0.55, 'Reading avatars…');
@@ -596,4 +597,9 @@ class Game {
   }
 }
 
-new Game().boot();
+try {
+  new Game().boot();
+} catch (e) {
+  console.error(e);
+  document.getElementById('ui').innerHTML = '<div class="screen"><div class="panel title-card"><h2>Could not start 3D graphics</h2><p>' + String(e.message).replace(/</g, '&lt;') + '</p><p class="muted">Update your graphics driver, or make sure WebGL 2 is available.</p></div></div>';
+}

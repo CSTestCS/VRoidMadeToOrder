@@ -251,7 +251,7 @@ export class Shop {
     return {
       shop: { pos: this.pt('Cam_Shop'), target: this.pt('Cam_ShopTarget') },
       workroom: { pos: new THREE.Vector3(0.0, 1.45, -3.6), target: new THREE.Vector3(0, 1.0, -6.3) },
-      dye: { pos: new THREE.Vector3(-1.9, 2.1, -6.9), target: new THREE.Vector3(-3.0, 1.1, -8.3) },
+      dye: { pos: new THREE.Vector3(-2.2, 2.55, -7.2), target: new THREE.Vector3(-3.0, 1.0, -8.3) },
     };
   }
 }
