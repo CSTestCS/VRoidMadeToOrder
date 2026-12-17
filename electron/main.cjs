@@ -5,7 +5,7 @@ const fs = require('fs');
 
 // Serve the game from app://game/ so fetch(), IndexedDB and module scripts work like on the web.
 protocol.registerSchemesAsPrivileged([{ scheme: 'app', privileges: { standard: true, secure: true, supportFetchAPI: true, stream: true } }]);
-const DIST = path.join(__dirname, '..', 'dist');
+const DIST = path.join(__dirname, '..', 'webdist');
 app.commandLine.appendSwitch('ignore-gpu-blocklist');
 if (process.env.VMTO_SMOKE) { app.commandLine.appendSwitch('use-angle', 'swiftshader'); app.commandLine.appendSwitch('enable-unsafe-swiftshader'); }
 
